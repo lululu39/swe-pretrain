@@ -1,6 +1,8 @@
 # SWE-PreTrain Reference Baselines and Historical Ports
 
-Every directory under `baselines/` (except `baselines/common/`) is a self-contained SWE-PreTrain submission directory (`train.py` + `model.py`) that can be evaluated directly with `python -m swe_pretrain.judge` or packed with `python scripts/pack.py`. See [`../docs/BASELINES.md`](../docs/BASELINES.md) for the complete per-record table of dates, steps, clocked seconds, `dev` AgenticBPB scores, and reproduction commands.
+Every directory under `baselines/` (except `baselines/common/` and `baselines/qwen3_340m/`) is a self-contained SWE-PreTrain submission directory (`train.py` + `model.py`) that can be evaluated directly with `python -m swe_pretrain.judge` or packed with `python scripts/pack.py`. See [`../docs/BASELINES.md`](../docs/BASELINES.md) for the complete per-record table of dates, steps, clocked seconds, `dev` AgenticBPB scores, and reproduction commands.
+
+The [Qwen3-340M residual experiment](qwen3_340m/README.md) runs from the repository root. It reuses the open-track trainer with a fixed 61,655-step schedule, a 15,414-step stop and the official Dev scorer.
 
 ---
 

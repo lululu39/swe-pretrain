@@ -1,0 +1,72 @@
+# Qwen3-340M residual comparison
+
+These runs use the [published Qwen3-340M architecture](https://huggingface.co/wchai/swe-pretrain-baseline-340m/blob/ef10094a64a1e698a20f7fa9b2791c40bef2aee2/config.json) and the [22.8M architecture ablation recipe](../../docs/BASELINES.md). The [experiment report](https://wenhaochai.com/exps/swe-pretrain.html) describes the full-data ladder and Dev AgenticBPB.
+
+## Data and launch
+
+Run from the repository root with an activated Python environment. The tested stack is Python 3.12, PyTorch 2.9.1+cu128, Triton 3.5.1, kernels 0.17.2, tokenizers 0.22.1 and eight Hopper GPUs. Install the dependencies declared in the root pyproject. Use the same Hugging Face cache for prefetch and training. The preparation script downloads the pinned datasets, builds both sets of decontamination splits, and tokenizes the 21 sources in the official order. Allow about 700 GB of disk space for a fresh build.
+
+```bash
+export DATA=/path/to/mix
+export OUTPUT=/path/to/runs
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+bash baselines/qwen3_340m/prepare.sh "$DATA"
+```
+
+The prepared root contains `train/{tokens.bin,offsets.npy,manifest.json}`, `dev/sessions.jsonl.gz` and `tokenizer/tokenizer.json`. The full trainer checks all source counts, byte totals, token totals and order before starting. The Flash subset is pinned to the same Open-SWE-Traces commit as the other OpenHands sources because the old v1.1 tag is unavailable. Its train and dev counts match the published splits.
+
+Choose one method and a fresh output directory. A smoke test runs two updates and scores eight public development sessions after each update. It uses deterministic FA3 backward for replay comparisons and can also use the smaller public split.
+
+```bash
+bash baselines/qwen3_340m/run.sh --method vanilla --data "$DATA" --out "$OUTPUT/smoke" --smoke
+```
+
+The following command starts the 25% experiment for the selected method. Run it separately with each method from the table. Each launch uses all eight GPUs.
+
+```bash
+method=vanilla
+bash baselines/qwen3_340m/run.sh --method "$method" --data "$DATA" --out "$OUTPUT/$method"
+```
+
+| Method | Parameters | Residual path |
+| --- | ---: | --- |
+| `vanilla` | 602,509,312 | Add each Sandwich Norm branch to the current hidden state |
+| `attnres` | 602,559,488 | Eight groups of three blocks, 48 learned sublayer queries and one final query, all starting at zero |
+| `mhc` | 607,229,200 | Four streams, 20 iterations of column-first log-Sinkhorn, sum readout |
+| `chord` | 602,752,428 | Unit-RMS position, tangent velocity from rest and six position-conditioned controls |
+| `chord_multihead` | 602,753,712 | Four local 256-channel heads with initial retention biases for 0.2, 0.4, 0.6 and 0.8 |
+
+All models have 24 layers, width 1024, intermediate width 3584, 16 query and eight KV heads of width 64, 500,000 RoPE base, QK RMSNorm and untied 128,256-row input and output weights. Vanilla, Block AttnRes and mHC use the original learned pre- and post-branch RMSNorms. Chord uses the fused normalized lookahead with the learned pre-branch gain, and Soft Force (τ = 0.05) on the raw branch outputs. Each head has its own spherical state. Position steps start at 0.05, the two velocity-write gains at 0.5, and single-head retention at 0.5. The terminal FFN consumes only the first three controls.
+
+## Training and checkpoints
+
+- Seed 0 and data seed 42. The reference loader selects each rank's four windows from one coprime permutation. Each update accumulates all four, averages across eight ranks, and clips each optimizer group once. Each window has 32,768 tokens, with per-document causal attention and the last position masked in the loss. Vocabulary-gradient tiles have 2,048 rows. Parameters, optimizer states and communication stay on GPU during training.
+- Shared weights use the reference initialization including the common embedding/head draw. Residual matrices have a separate seed, keeping the shared draws identical. As in [NextTransformer's MuonH recipe](https://github.com/lululu39/NextTransformer/blob/7ca9884/docs/runs/2026-12-05-moe-chord-optimizer-alignment.md), mHC and Chord projections start at normal standard deviation 0.006, since norm-preserving updates would freeze an all-zero matrix. Modulation scales start at 0.01. Each local Chord projection is a separate MuonH matrix. Vectors including queries, gains and biases use Adam.
+- `lr_mult=1.0`. MuonH on block matrices and AdamH on the LM head peak at 0.02. Adam on embeddings and vectors peaks at 0.008. Use the unmodified step schedule over 61,655 updates, with 12,331 constant steps followed by linear decay. The default stop is 15,414 updates (16,162,750,464 input tokens). There is no wall-clock budget.
+- At steps 6,166, 12,331 and 15,414, the official scorer evaluates all 495 public Dev sessions with its sliding windows, roundtrip, offset and causality checks. The five metrics are `bpb_tool_args` (AgenticBPB), `bpb_tool_call`, `bpb_reply`, `bpb` (assistant turns) and `bpb_all`. See `metrics.jsonl`, the per-rank files under each checkpoint's `score/`, and `score.json`. The run JSON records parameter counts. Training throughput uses the slowest rank per update, excluding scoring and checkpoint I/O. The first update includes compilation. Peak allocated GPU memory is the maximum across ranks in the interval.
+- Each committed checkpoint contains the model, tokenizer, configuration, optimizer including momentum, eight RNG files, completed step and next data window. Resume into a fresh directory using the same data and method. The absolute stop and evaluation steps retain the full-budget schedule.
+
+```bash
+bash baselines/qwen3_340m/run.sh --method "$method" --data "$DATA" \
+    --resume "$OUTPUT/$method/checkpoint_12331" --out "$OUTPUT/$method-resumed"
+```
+
+A later continuation beyond the quarter checkpoint requires an explicit higher `--stop-step`. The initial comparison stops at 25%. The scoring entry point also works with `python -m swe_pretrain.score --submission baselines/qwen3_340m --ckpt CHECKPOINT --sessions "$DATA/dev/sessions.jsonl.gz" --out score.json --gpus 8`.
+
+## Bounded verification
+
+Each variant completed two global updates from the same full-mix windows, two official scoring passes on eight Dev sessions (including a session longer than the context), and a replay of update two from checkpoint one. The deterministic replay matched the uninterrupted loss, model tensors and optimizer state on all eight ranks. All five BPBs were finite and all causal, roundtrip and offset checks passed. The tests used eight H100 80GB GPUs. The following observations describe the second smoke update only. They include data loading and exclude evaluation and checkpoint writes.
+
+| Method | Tokens/s (8 GPUs) | Peak training allocation per GPU |
+| --- | ---: | ---: |
+| Vanilla | 424,362 | 42.36 GiB |
+| Block AttnRes | 412,172 | 47.76 GiB |
+| mHC | 373,148 | 70.58 GiB |
+| ChordRes | 420,984 | 48.50 GiB |
+| Multi-Head ChordRes | 406,148 | 48.61 GiB |
+
+The first ChordRes losses were 29.63 and 29.62 nats, falling to 11.24 and 11.25 on the second update. Vanilla started at 12.23. The input embedding and output head share their initial random draw. Chord starts with the embedding direction at unit RMS. These start-up measurements cover two updates and give no convergence estimate.
+
+## Kernel provenance
+
+The [NextTransformer fork](https://github.com/lululu39/NextTransformer/tree/053c6f624011115d4f51c0b302e7590779c64d02) supplies the NeMo Triton block-history kernels, NeMo AutoModel projection/collapse/expand and Transformer Engine log-Sinkhorn, plus Chord's fused grouped read and soft write. The read kernel supports one and four groups. The local adapters use the same math on flattened windows. See [MIT](kernels/LICENSE-NextTransformer) and [Apache 2.0](kernels/LICENSE-Apache-2.0).

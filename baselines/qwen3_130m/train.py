@@ -38,7 +38,10 @@ for _p in (os.environ.get("SWE_PRETRAIN_ROOT"), os.path.dirname(os.path.dirname(
         sys.path.append(_p)
 from swe_pretrain import clock  # noqa: E402
 
-import model as M  # noqa: E402
+if __package__:
+    from . import model as M
+else:
+    import model as M  # noqa: E402
 
 
 def parse():

@@ -33,7 +33,7 @@
       "source": "train",
       "order": 1,
       "dataset_id": "nvidia/Open-SWE-Traces",
-      "revision": "v1.1",
+      "revision": "4fa4c2ae9afc6b397bc50391d43450c79993c138",
       "path_patterns": [
         "data/openhands/deepseek_v4_flash_0731/*/*.parquet"
       ],

@@ -85,8 +85,12 @@ class Block(nn.Module):
 
 
 def block_pre(x, ln, wq, wk, wv, qn, kn, cos, sin, H: int, KV: int, hd: int, eps: float):
-    N = x.shape[0]
     h = rms_norm(x, ln, eps).to(torch.bfloat16)
+    return project_qkv(h, wq, wk, wv, qn, kn, cos, sin, H, KV, hd, eps)
+
+
+def project_qkv(h, wq, wk, wv, qn, kn, cos, sin, H: int, KV: int, hd: int, eps: float):
+    N = h.shape[0]
     q = F.linear(h, wq.to(torch.bfloat16)).view(N, H, hd)
     k = F.linear(h, wk.to(torch.bfloat16)).view(N, KV, hd)
     v = F.linear(h, wv.to(torch.bfloat16)).view(N, KV, hd)
