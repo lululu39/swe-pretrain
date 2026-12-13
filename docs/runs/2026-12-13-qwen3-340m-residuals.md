@@ -1,6 +1,8 @@
 # Qwen3-340M residual comparison at 30% of the training epoch
 
-The serial queue started on 2026-12-13 at 17:43 Beijing time. Its first five jobs use [the same trainer at e79c09a](../../baselines/qwen3_340m/README.md) and an independent frozen checkout of that revision. At 18:23 Beijing time, the matched Vanilla control was queued immediately after ChordRes. The active trainer and all eight ranks continued without a restart. Queue order does not indicate completion.
+## Initial queue with LR multiplier 1.0
+
+The initial serial queue started on 2026-12-13 at 17:43 Beijing time. Its first five jobs use [the same trainer at e79c09a](../../baselines/qwen3_340m/README.md) and an independent frozen checkout of that revision. At 18:23 Beijing time, the matched Vanilla control was queued immediately after ChordRes. The active trainer and all eight ranks continued without a restart. Queue order does not indicate completion.
 
 | Order | Method | W&B run ID | Start | Planned end |
 | ---: | --- | --- | ---: | ---: |
@@ -20,6 +22,22 @@ The [published Qwen3-340M curve](https://wenhaochai.com/exps/swe-pretrain.html#o
 On 2026-12-13 at 22:29 Beijing time, the owner requested an early stop of ChordRes and an immediate start of Vanilla. The last logged ChordRes update was 7,000. Its complete checkpoint at 6,166 updates contains 6,465,519,616 input tokens of training progress, the optimizer, the data cursor and eight RNG states. The 495-session Dev AgenticBPB was 0.210893. The queue audit reported a failure because the planned 20% and 30% checkpoints were absent after the manual stop.
 
 Vanilla started from scratch at 22:29:47 Beijing time. The two run configurations match apart from the residual method and parameter counts. Only the 10% evaluation is available for this ChordRes segment.
+
+The owner stopped the initial queue on 2026-12-13 at 23:21 Beijing time. Vanilla last logged step 1,300 and did not reach the first checkpoint. The remaining SWE jobs in that queue were cancelled.
+
+## Restart with LR multiplier 0.5
+
+The new queue started on 2026-12-13 at 23:22:52 Beijing time. Four SWE runs start from the original initialization with separate run IDs, using [trainer revision b841eae](https://github.com/lululu39/swe-pretrain/commit/b841eae1b6c3988fd9cf303f253097a54025c502). Vanilla is excluded from this queue. The earlier Vanilla run uses a different learning rate and cannot serve as a matched control for these runs.
+
+The only training change is `--lr-mult 0.5`. The peak learning rates are 0.01 for MuonH and AdamH and 0.004 for Adam. The 61,655-step schedule, stop at 18,496, three evaluation milestones, seeds, dataset and batch order remain unchanged. All eight ranks confirmed the new rates on the first update of ChordRes.
+
+| Order | Method | W&B run ID | Start | Planned end |
+| ---: | --- | --- | ---: | ---: |
+| 1 | ChordRes | `622399c5` | 0 | 18,496 |
+| 2 | Block AttnRes | `087dfcef` | 0 | 18,496 |
+| 3 | Four-head group-local ChordRes | `0f2b4080` | 0 | 18,496 |
+| 4 | mHC | `7751b945` | 0 | 18,496 |
+| 5 | NextTransformer dense fixed-recursive mHC | `4ecba82f` | 33,500 | 46,875 |
 
 ## Loop continuation
 
