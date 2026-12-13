@@ -4,7 +4,7 @@ import unittest
 import torch
 
 from baselines.qwen3_340m.model import CONFIG, METHODS, BETA, Qwen3, base
-from baselines.qwen3_340m.train import BATCH, CONTEXT, MILESTONES, STEPS, TOKENS, recipe
+from baselines.qwen3_340m.train import BATCH, CONTEXT, MILESTONES, STEPS, TOKENS, learning_rates, recipe
 
 
 class ResidualRecipe(unittest.TestCase):
@@ -17,6 +17,12 @@ class ResidualRecipe(unittest.TestCase):
         self.assertEqual(recipe.lr_factor(12330, STEPS), 1.)
         self.assertAlmostEqual(recipe.lr_factor(18495, STEPS), (STEPS - 18495) / (STEPS - 12331))
         self.assertEqual(recipe.lr_factor(STEPS, STEPS), 0.)
+
+    def test_learning_rate_multiplier(self):
+        for step in (0, 12330, 18495, STEPS):
+            factor = recipe.lr_factor(step, STEPS)
+            self.assertEqual(learning_rates(step, 1.0), (.02 * factor, .008 * factor))
+            self.assertEqual(learning_rates(step, .5), (.01 * factor, .004 * factor))
 
     def test_optimizer_ownership_and_initialization(self):
         small = dict(CONFIG, hidden=64, layers=3, vocab=128, inter=128, heads=4, kv_heads=2, head_dim=16)

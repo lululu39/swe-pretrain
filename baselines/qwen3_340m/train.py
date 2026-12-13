@@ -30,12 +30,15 @@ def options():
     parser.add_argument("--data", required=True, type=Path, help="Root containing train, dev and tokenizer")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--resume", type=Path, help="Completed checkpoint directory")
+    parser.add_argument("--lr-mult", type=float, default=1.0, help="Scale all three optimizer learning rates")
     parser.add_argument("--stop-step", type=int, default=MILESTONES[-1],
                         help="Absolute end step. Extending past 30%% requires a checkpoint at or beyond 30%%.")
     parser.add_argument("--smoke", action="store_true", help="Two full updates on public data, scoring eight dev sessions")
     args = parser.parse_args()
     if not 1 <= args.stop_step <= STEPS:
         parser.error("stop step outside the schedule")
+    if not np.isfinite(args.lr_mult) or args.lr_mult <= 0:
+        parser.error("--lr-mult must be finite and positive")
     return args
 
 
@@ -140,7 +143,12 @@ def tiled_ce(h, head, targets, weights, chunk=2048):
     return loss * inv_n, dh, dw.to(h.dtype)
 
 
-def update(model, opt, loader, rope, step, device):
+def learning_rates(step, lr_mult):
+    factor = lr_mult * recipe.lr_factor(step, STEPS)
+    return .02 * factor, .008 * factor
+
+
+def update(model, opt, loader, rope, rates, device):
     # Each rank processes its original four windows in order. Reduce and clip once per global update.
     ids, _, _ = loader.next(device)
     unique = loader.uniq
@@ -175,8 +183,7 @@ def update(model, opt, loader, rope, step, device):
         if group == "adam":
             model.embed.weight.grad.index_copy_(0, unique, rows)
 
-    factor = recipe.lr_factor(step, STEPS)
-    norms = opt.step(.02 * factor, .008 * factor, wait)
+    norms = opt.step(*rates, wait)
     model.zero_grad(set_to_none=True)
     dist.all_reduce(total, op=dist.ReduceOp.AVG)
     return total / len(windows), norms
@@ -187,7 +194,7 @@ def train(args, rank, device):
     torch.backends.cuda.matmul.allow_tf32 = True
     tokens, data = dataset(args.data, args.smoke)
     identity = dict(method=args.method, model=CONFIG, seed=SEED, data_seed=42 + SEED, data=data,
-                    batch=BATCH, context=CONTEXT, world_size=RANKS, schedule_steps=STEPS, lr_mult=1.,
+                    batch=BATCH, context=CONTEXT, world_size=RANKS, schedule_steps=STEPS, lr_mult=args.lr_mult,
                     decay=.8, smoke=args.smoke)
     experiment = dict(identity=identity, tokenizer=args.data / "tokenizer/tokenizer.json")
     model = Qwen3(args.method).to(device)
@@ -228,7 +235,8 @@ def train(args, rank, device):
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         begin = time.monotonic()
-        loss, norms = update(model, opt, loader, rope, index, device)
+        rates = learning_rates(index, args.lr_mult)
+        loss, norms = update(model, opt, loader, rope, rates, device)
         torch.cuda.synchronize()
         elapsed = time.monotonic() - begin
         step = index + 1
@@ -242,9 +250,8 @@ def train(args, rank, device):
         if not torch.isfinite(loss):
             raise FloatingPointError(f"non-finite loss at step {step}")
         if step <= start + 3 or step % 50 == 0 or step in milestones or step == stop:
-            factor = recipe.lr_factor(index, STEPS)
             log(dict(event="train", step=step, tokens=step * BATCH * CONTEXT, loss=loss.item(),
-                     muonh_lr=.02 * factor, adam_lr=.008 * factor, seconds=interval_seconds / interval_steps,
+                     muonh_lr=rates[0], adam_lr=rates[1], seconds=interval_seconds / interval_steps,
                      tokens_per_second=interval_steps * BATCH * CONTEXT / interval_seconds,
                      peak_GiB=interval_peak, measured_steps=interval_steps,
                      **{k: v.item() for k, v in norms.items()}))
