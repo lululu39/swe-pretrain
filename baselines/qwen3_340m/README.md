@@ -21,7 +21,7 @@ Choose one method and a fresh output directory. A smoke test runs two updates an
 bash baselines/qwen3_340m/run.sh --method vanilla --data "$DATA" --out "$OUTPUT/smoke" --smoke
 ```
 
-The following command starts the 25% experiment for the selected method. Run it separately with each method from the table. Each launch uses all eight GPUs.
+The following command starts the 30% experiment for the selected method. Run it separately with each method from the table. Each launch uses all eight GPUs.
 
 ```bash
 method=vanilla
@@ -42,8 +42,8 @@ All models have 24 layers, width 1024, intermediate width 3584, 16 query and eig
 
 - Seed 0 and data seed 42. The reference loader selects each rank's four windows from one coprime permutation. Each update accumulates all four, averages across eight ranks, and clips each optimizer group once. Each window has 32,768 tokens, with per-document causal attention and the last position masked in the loss. Vocabulary-gradient tiles have 2,048 rows. Parameters, optimizer states and communication stay on GPU during training.
 - Shared weights use the reference initialization including the common embedding/head draw. Residual matrices have a separate seed, keeping the shared draws identical. As in [NextTransformer's MuonH recipe](https://github.com/lululu39/NextTransformer/blob/7ca9884/docs/runs/2026-12-05-moe-chord-optimizer-alignment.md), mHC and Chord projections start at normal standard deviation 0.006, since norm-preserving updates would freeze an all-zero matrix. Modulation scales start at 0.01. Each local Chord projection is a separate MuonH matrix. Vectors including queries, gains and biases use Adam.
-- `lr_mult=1.0`. MuonH on block matrices and AdamH on the LM head peak at 0.02. Adam on embeddings and vectors peaks at 0.008. Use the unmodified step schedule over 61,655 updates, with 12,331 constant steps followed by linear decay. The default stop is 15,414 updates (16,162,750,464 input tokens). There is no wall-clock budget.
-- At steps 6,166, 12,331 and 15,414, the official scorer evaluates all 495 public Dev sessions with its sliding windows, roundtrip, offset and causality checks. The five metrics are `bpb_tool_args` (AgenticBPB), `bpb_tool_call`, `bpb_reply`, `bpb` (assistant turns) and `bpb_all`. See `metrics.jsonl`, the per-rank files under each checkpoint's `score/`, and `score.json`. The run JSON records parameter counts. Training throughput uses the slowest rank per update, excluding scoring and checkpoint I/O. The first update includes compilation. Peak allocated GPU memory is the maximum across ranks in the interval.
+- `lr_mult=1.0`. MuonH on block matrices and AdamH on the LM head peak at 0.02. Adam on embeddings and vectors peaks at 0.008. Use the unmodified step schedule over 61,655 updates, with 12,331 constant steps followed by linear decay. The default stop is 18,496 updates (19,394,461,696 input tokens). There is no wall-clock budget.
+- At steps 6,166, 12,331 and 18,496, the official scorer evaluates all 495 public Dev sessions with its sliding windows, roundtrip, offset and causality checks. The five metrics are `bpb_tool_args` (AgenticBPB), `bpb_tool_call`, `bpb_reply`, `bpb` (assistant turns) and `bpb_all`. See `metrics.jsonl`, the per-rank files under each checkpoint's `score/`, and `score.json`. The run JSON records parameter counts. Training throughput uses the slowest rank per update, excluding scoring and checkpoint I/O. The first update includes compilation. Peak allocated GPU memory is the maximum across ranks in the interval.
 - Each committed checkpoint contains the model, tokenizer, configuration, optimizer including momentum, eight RNG files, completed step and next data window. Resume into a fresh directory using the same data and method. The absolute stop and evaluation steps retain the full-budget schedule.
 
 ```bash
@@ -51,7 +51,7 @@ bash baselines/qwen3_340m/run.sh --method "$method" --data "$DATA" \
     --resume "$OUTPUT/$method/checkpoint_12331" --out "$OUTPUT/$method-resumed"
 ```
 
-A later continuation beyond the quarter checkpoint requires an explicit higher `--stop-step`. The initial comparison stops at 25%. The scoring entry point also works with `python -m swe_pretrain.score --submission baselines/qwen3_340m --ckpt CHECKPOINT --sessions "$DATA/dev/sessions.jsonl.gz" --out score.json --gpus 8`.
+A later continuation beyond the 30% checkpoint requires an explicit higher `--stop-step`. The initial comparison stops at 30%. The scoring entry point also works with `python -m swe_pretrain.score --submission baselines/qwen3_340m --ckpt CHECKPOINT --sessions "$DATA/dev/sessions.jsonl.gz" --out score.json --gpus 8`.
 
 ## Bounded verification
 

@@ -13,9 +13,9 @@ class ResidualRecipe(unittest.TestCase):
             m = Qwen3("vanilla")
         self.assertEqual(sum(p.numel() for p in m.parameters()), 602_509_312)
         self.assertEqual(TOKENS // (BATCH * CONTEXT), STEPS)
-        self.assertEqual(MILESTONES, (6166, 12331, 15414))
+        self.assertEqual(MILESTONES, (6166, 12331, 18496))
         self.assertEqual(recipe.lr_factor(12330, STEPS), 1.)
-        self.assertAlmostEqual(recipe.lr_factor(15413, STEPS), (STEPS - 15413) / (STEPS - 12331))
+        self.assertAlmostEqual(recipe.lr_factor(18495, STEPS), (STEPS - 18495) / (STEPS - 12331))
         self.assertEqual(recipe.lr_factor(STEPS, STEPS), 0.)
 
     def test_optimizer_ownership_and_initialization(self):

@@ -16,7 +16,7 @@ from baselines.qwen3_340m.model import CONFIG, METHODS, Qwen3, base
 from swe_pretrain import score
 
 STEPS = 61_655
-MILESTONES = (6_166, 12_331, 15_414)
+MILESTONES = (6_166, 12_331, 18_496)
 BATCH = 32
 CONTEXT = CONFIG["seq_len"]
 SEED = 0
@@ -31,7 +31,7 @@ def options():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--resume", type=Path, help="Completed checkpoint directory")
     parser.add_argument("--stop-step", type=int, default=MILESTONES[-1],
-                        help="Absolute end step. Extending past 25%% requires a quarter-run checkpoint.")
+                        help="Absolute end step. Extending past 30%% requires a checkpoint at or beyond 30%%.")
     parser.add_argument("--smoke", action="store_true", help="Two full updates on public data, scoring eight dev sessions")
     args = parser.parse_args()
     if not 1 <= args.stop_step <= STEPS:
@@ -197,7 +197,7 @@ def train(args, rank, device):
     start = restore(args.resume, identity, model, opt, rank, device) if args.resume else 0
     stop = 2 if args.smoke else args.stop_step
     if start >= stop or (stop > MILESTONES[-1] and start < MILESTONES[-1]):
-        raise ValueError("check --stop-step against the resumed checkpoint and the quarter-run limit")
+        raise ValueError("check --stop-step against the resumed checkpoint and the 30% limit")
     milestones = (1, 2) if args.smoke else tuple(s for s in MILESTONES if s <= stop)
     loader = recipe.Loader(tokens, CONTEXT, BATCH, rank, RANKS, 42 + SEED, start_step=start)
     rope = base.rope_tables(CONTEXT, CONFIG["head_dim"], CONFIG["rope_theta"], device)
