@@ -31,11 +31,13 @@ def options():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--resume", type=Path, help="Completed checkpoint directory")
     parser.add_argument("--lr-mult", type=float, default=1.0, help="Scale all three optimizer learning rates")
+    parser.add_argument("--schedule-steps", type=int, default=STEPS,
+                        help="Total updates in the LR schedule, including any resumed segment")
     parser.add_argument("--stop-step", type=int, default=MILESTONES[-1],
                         help="Absolute end step. Extending past 30%% requires a checkpoint at or beyond 30%%.")
     parser.add_argument("--smoke", action="store_true", help="Two full updates on public data, scoring eight dev sessions")
     args = parser.parse_args()
-    if not 1 <= args.stop_step <= STEPS:
+    if not 1 <= args.stop_step <= args.schedule_steps <= STEPS:
         parser.error("stop step outside the schedule")
     if not np.isfinite(args.lr_mult) or args.lr_mult <= 0:
         parser.error("--lr-mult must be finite and positive")
@@ -143,8 +145,8 @@ def tiled_ce(h, head, targets, weights, chunk=2048):
     return loss * inv_n, dh, dw.to(h.dtype)
 
 
-def learning_rates(step, lr_mult):
-    factor = lr_mult * recipe.lr_factor(step, STEPS)
+def learning_rates(step, lr_mult, schedule_steps=STEPS):
+    factor = lr_mult * recipe.lr_factor(step, schedule_steps)
     return .02 * factor, .008 * factor
 
 
@@ -194,8 +196,8 @@ def train(args, rank, device):
     torch.backends.cuda.matmul.allow_tf32 = True
     tokens, data = dataset(args.data, args.smoke)
     identity = dict(method=args.method, model=CONFIG, seed=SEED, data_seed=42 + SEED, data=data,
-                    batch=BATCH, context=CONTEXT, world_size=RANKS, schedule_steps=STEPS, lr_mult=args.lr_mult,
-                    decay=.8, smoke=args.smoke)
+                    batch=BATCH, context=CONTEXT, world_size=RANKS,
+                    schedule_steps=args.schedule_steps, lr_mult=args.lr_mult, decay=.8, smoke=args.smoke)
     experiment = dict(identity=identity, tokenizer=args.data / "tokenizer/tokenizer.json")
     model = Qwen3(args.method).to(device)
     model.deterministic = args.smoke
@@ -235,7 +237,7 @@ def train(args, rank, device):
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         begin = time.monotonic()
-        rates = learning_rates(index, args.lr_mult)
+        rates = learning_rates(index, args.lr_mult, args.schedule_steps)
         loss, norms = update(model, opt, loader, rope, rates, device)
         torch.cuda.synchronize()
         elapsed = time.monotonic() - begin

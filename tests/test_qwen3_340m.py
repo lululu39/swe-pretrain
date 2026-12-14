@@ -24,6 +24,14 @@ class ResidualRecipe(unittest.TestCase):
             self.assertEqual(learning_rates(step, 1.0), (.02 * factor, .008 * factor))
             self.assertEqual(learning_rates(step, .5), (.01 * factor, .004 * factor))
 
+    def test_complete_decay_at_thirty_percent(self):
+        end = MILESTONES[-1]
+        for step in (0, 3699, 3700, 3701, 6165, 12330, end - 1, end):
+            factor = min(1., (end - step) / 14796)
+            muonh, adam = learning_rates(step, .5, end)
+            self.assertAlmostEqual(muonh, .01 * factor)
+            self.assertAlmostEqual(adam, .004 * factor)
+
     def test_optimizer_ownership_and_initialization(self):
         small = dict(CONFIG, hidden=64, layers=3, vocab=128, inter=128, heads=4, kv_heads=2, head_dim=16)
         ref = base.Qwen3(small)
