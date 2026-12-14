@@ -1,0 +1,20 @@
+# Qwen3-340M matched comparison with a complete 19.39B-token LR schedule
+
+Training started on 2026-12-14 at 09:13:21 Beijing time on eight H100 GPUs. The five SWE methods start from scratch on [revision e7d7d32](https://github.com/lululu39/swe-pretrain/commit/e7d7d32c873c4a8d081a3571c422e0de7a62e5fc). Their W&B group is `Qwen3-340M-19B-full-decay-lr0.5-s0`. The [earlier partial-schedule runs](2026-12-13-qwen3-340m-residuals.md) are separate.
+
+| Order | Method | W&B run ID | Start | Planned end |
+| ---: | --- | --- | ---: | ---: |
+| 1 | Vanilla | `0611a3b8` | 0 | 18,496 |
+| 2 | ChordRes | `c90f3474` | 0 | 18,496 |
+| 3 | Block AttnRes | `d118d1cb` | 0 | 18,496 |
+| 4 | Four-head group-local ChordRes | `3ef3342e` | 0 | 18,496 |
+| 5 | mHC | `4e38d015` | 0 | 18,496 |
+| 6 | NextTransformer dense fixed-recursive mHC | `4ecba82f` | 33,500 | 46,875 |
+
+## Shared SWE settings
+
+Use the [340M launcher](../../baselines/qwen3_340m/README.md) with `--lr-mult 0.5 --schedule-steps 18496 --stop-step 18496`. The recipe retains seed 0, data seed 42, 24 layers of width 1,024, BF16 activations, global batch 32 and 32,768 tokens per sequence. Each model consumes the same first 19,394,461,696 tokens in the training permutation. The [Flash data pin](../../AGENTS.md) is unchanged.
+
+The learning rates peak at 0.01 for MuonH and AdamH and 0.004 for Adam. The 20% constant phase covers 3,700 steps. The 14,796-step linear decay finishes at the end of the budget. With the reference zero-based convention the last update uses 1/14,796 of the peak. The schedule length is part of checkpoint identity. All five runs save complete checkpoints and evaluate the 495 Dev sessions at 6,166, 12,331 and 18,496 updates. These milestones correspond to approximately one third, two thirds and all of the new schedule.
+
+The final job resumes NextTransformer Loop mHC at 33,500 with the original configuration, 49.152B-token budget and W&B run. All nine checkpoint files passed SHA-256 checks before launch.

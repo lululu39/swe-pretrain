@@ -39,6 +39,8 @@ The only training change is `--lr-mult 0.5`. The peak learning rates are 0.01 fo
 | 4 | mHC | `7751b945` | 0 | 18,496 |
 | 5 | NextTransformer dense fixed-recursive mHC | `4ecba82f` | 33,500 | 46,875 |
 
+This queue stopped on 2026-12-14 at 09:11 Beijing time. ChordRes last logged step 14,400 and retained checkpoints at 6,166 and 12,331. The [five-model comparison with a complete LR schedule](2026-12-14-qwen3-340m-full-decay.md) replaces both earlier queues and includes the pending Loop continuation.
+
 ## Loop continuation
 
 The final job continues the earlier NextTransformer experiment on revision `053c6f624011115d4f51c0b302e7590779c64d02` with its original run ID, optimizer, data cursor, seed 42 and full evaluation protocol. The model and eight rank files passed SHA-256 validation before scheduling. The remaining CORE-22 evaluations are at 40,000 and 46,875.
