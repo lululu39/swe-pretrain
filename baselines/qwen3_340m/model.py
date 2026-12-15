@@ -128,9 +128,21 @@ class Qwen3(base.Qwen3):
             self.final_query = nn.Parameter(torch.zeros(width))
         self.qkv, self.attention_out, self.mlp = qkv, attention_out, mlp
 
+    def lm_head_seed(self, seed):
+        # Keep the backbone and residual generators at seed and seed + 1.
+        return seed + 2 if self.method == "chord_multihead" and self.chord_norm_version == 2 else None
+
     @torch.no_grad()
     def init_weights(self, seed):
         super().init_weights(seed)
+        # The spherical state retains the embedding direction. A shared draw
+        # would make the initial head predict the current token almost surely.
+        head_seed = self.lm_head_seed(seed)
+        if head_seed is not None:
+            head = self.lm_head.weight
+            gen = torch.Generator(device=head.device).manual_seed(head_seed)
+            nn.init.trunc_normal_(head, 0., 1., -3., 3., generator=gen)
+            head.div_(math.sqrt(self.c["hidden"]))
         # Draw the extra weights separately to keep shared backbone draws identical.
         gen = torch.Generator(device=self.norm.device).manual_seed(seed + 1)
         for block in self.layers:

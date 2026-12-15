@@ -201,8 +201,12 @@ def train(args, rank, device):
     if args.resume:
         record = json.loads((args.resume / "config.json").read_text())
         model = Qwen3(args.method, chord_norm_version=record.get("chord_norm_version", 1))
+        head_seed = record.get("lm_head_seed")
     else:
         model = Qwen3(args.method)
+        head_seed = model.lm_head_seed(SEED)
+    if head_seed is not None:
+        identity["lm_head_seed"] = head_seed
     if model.chord and model.chord_norm_version != 1:
         identity["chord_norm_version"] = model.chord_norm_version
     experiment = dict(identity=identity, tokenizer=args.data / "tokenizer/tokenizer.json")

@@ -52,7 +52,13 @@ class ResidualRecipe(unittest.TestCase):
                 m.init_weights(0)
                 params = dict(m.named_parameters())
                 for name, weight in ref.named_parameters():
-                    self.assertTrue(torch.equal(weight, params[name]), name)
+                    if method == "chord_multihead" and name == "lm_head.weight":
+                        gen = torch.Generator().manual_seed(2)
+                        z = torch.nn.init.trunc_normal_(torch.empty_like(weight), 0., 1., -3., 3., generator=gen)
+                        self.assertTrue(torch.equal(params[name], z / small["hidden"] ** .5))
+                        self.assertFalse(torch.equal(weight, params[name]))
+                    else:
+                        self.assertTrue(torch.equal(weight, params[name]), name)
                 opt = recipe.MuonH(m)
                 self.assertIs(opt.head, m.lm_head.weight)
                 enrolled = opt.muon + [opt.head] + opt.adam_params
