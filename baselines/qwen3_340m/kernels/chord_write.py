@@ -12,6 +12,8 @@ def _soft_update_write(
     V,
     F,
     P,
+    POST,
+    DPOST,
     NH,
     NV,
     GH,
@@ -20,6 +22,7 @@ def _soft_update_write(
     DV,
     DF,
     DP,
+    G: tl.constexpr,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
     BACKWARD: tl.constexpr,
@@ -39,7 +42,11 @@ def _soft_update_write(
     gamma_diff = gamma_par - gamma_perp
     f2 = tl.sum(force * force, 0) / D
     fi = tl.rsqrt(f2 + TAU_SQ)
-    delta = force * fi
+    soft = force * fi
+    delta = soft
+    if POST is not None:
+        post = tl.load(POST + (row % G) * D + lane, lane < D, 0.0)
+        delta = soft * post
     v2 = tl.sum(v * v, 0) / D
     den = tl.maximum(v2, 1e-12)
     along = tl.sum(delta * v, 0) / D / den
@@ -88,9 +95,11 @@ def _soft_update_write(
         g_delta = perp * g_mixed + g_dot * v
         g_v = gv_direct + (gain * along) * g_mixed
         g_v += g_dot * (delta - tl.where(v2 >= 1e-12, 2.0 * along * v, 0.0))
-        # The update direction depends only on force. Differentiate its smooth RMS
-        # denominator at every magnitude, including zero.
-        g_force = fi * (g_delta - delta * (tl.sum(g_delta * delta, 0) / D))
+        # Differentiate the channel gain before the smooth RMS denominator.
+        if POST is not None:
+            tl.store(DPOST + idx, g_delta * soft, lane < D)
+            g_delta *= post
+        g_force = fi * (g_delta - soft * (tl.sum(g_delta * soft, 0) / D))
         tl.store(DH + idx, g_mixed - g_chord, lane < D)
         tl.store(DV + idx, g_v, lane < D)
         tl.store(DF + idx, g_force, lane < D)
@@ -109,7 +118,7 @@ def _soft_update_write(
 class SoftUpdateWrite(torch.autograd.Function):
     @staticmethod
     @torch.amp.custom_fwd(device_type="cuda")
-    def forward(ctx, h, v, force, controls):
+    def forward(ctx, h, v, force, controls, post_gain):
         h, v, force = h.contiguous(), v.contiguous(), force.contiguous()
         width = h.size(-1)
         rows = h.numel() // width
@@ -119,6 +128,8 @@ class SoftUpdateWrite(torch.autograd.Function):
             v,
             force,
             controls,
+            post_gain,
+            None,
             nh,
             nv,
             None,
@@ -127,27 +138,31 @@ class SoftUpdateWrite(torch.autograd.Function):
             None,
             None,
             None,
+            h.size(-2),
             width,
             triton.next_power_of_2(width),
             False,
             FORCE_TAU**2,
         )
-        ctx.save_for_backward(h, v, force, controls)
+        ctx.save_for_backward(h, v, force, controls, post_gain)
         return nh, nv
 
     @staticmethod
     @torch.amp.custom_bwd(device_type="cuda")
     def backward(ctx, gh, gv):
-        h, v, force, controls = ctx.saved_tensors
+        h, v, force, controls, post_gain = ctx.saved_tensors
         width = h.size(-1)
         rows = h.numel() // width
         dh, dv, df = torch.empty_like(h), torch.empty_like(v), torch.empty_like(force)
         dc = torch.empty_like(controls)
+        dpost = post_gain.new_empty((h.size(0), post_gain.numel())) if post_gain is not None else None
         _soft_update_write[(rows,)](
             h,
             v,
             force,
             controls,
+            post_gain,
+            dpost,
             None,
             None,
             gh.contiguous(),
@@ -156,9 +171,10 @@ class SoftUpdateWrite(torch.autograd.Function):
             dv,
             df,
             dc,
+            h.size(-2),
             width,
             triton.next_power_of_2(width),
             True,
             FORCE_TAU**2,
         )
-        return dh, dv, df, dc
+        return dh, dv, df, dc, dpost.sum(0) if dpost is not None else None

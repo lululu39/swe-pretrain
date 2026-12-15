@@ -198,8 +198,15 @@ def train(args, rank, device):
     identity = dict(method=args.method, model=CONFIG, seed=SEED, data_seed=42 + SEED, data=data,
                     batch=BATCH, context=CONTEXT, world_size=RANKS,
                     schedule_steps=args.schedule_steps, lr_mult=args.lr_mult, decay=.8, smoke=args.smoke)
+    if args.resume:
+        record = json.loads((args.resume / "config.json").read_text())
+        model = Qwen3(args.method, chord_norm_version=record.get("chord_norm_version", 1))
+    else:
+        model = Qwen3(args.method)
+    if model.chord and model.chord_norm_version != 1:
+        identity["chord_norm_version"] = model.chord_norm_version
     experiment = dict(identity=identity, tokenizer=args.data / "tokenizer/tokenizer.json")
-    model = Qwen3(args.method).to(device)
+    model.to(device)
     model.deterministic = args.smoke
     model.init_weights(SEED)
     opt = recipe.MuonH(model)

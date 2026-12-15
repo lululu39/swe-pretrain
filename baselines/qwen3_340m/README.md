@@ -33,10 +33,14 @@ bash baselines/qwen3_340m/run.sh --method "$method" --lr-mult 0.5 --schedule-ste
 | `vanilla` | 602,509,312 | Add each Sandwich Norm branch to the current hidden state |
 | `attnres` | 602,559,488 | Eight groups of three blocks, 48 learned sublayer queries and one final query, all starting at zero |
 | `mhc` | 607,229,200 | Four streams, 20 iterations of column-first log-Sinkhorn, sum readout |
-| `chord` | 602,752,428 | Unit-RMS position, tangent velocity from rest and six position-conditioned controls |
-| `chord_multihead` | 602,753,712 | Four local 256-channel heads with initial retention biases for 0.2, 0.4, 0.6 and 0.8 |
+| `chord` | 602,801,580 | Unit-RMS position, tangent velocity from rest and six position-conditioned controls |
+| `chord_multihead` | 602,802,864 | Four local 256-channel heads with initial retention biases for 0.2, 0.4, 0.6 and 0.8 |
 
-All models have 24 layers, width 1024, intermediate width 3584, 16 query and eight KV heads of width 64, 500,000 RoPE base, QK RMSNorm and untied 128,256-row input and output weights. Vanilla, Block AttnRes and mHC use the original learned pre- and post-branch RMSNorms. Chord uses the fused normalized lookahead with the learned pre-branch gain, and Soft Force (τ = 0.05) on the raw branch outputs. Each head has its own spherical state. Position steps start at 0.05, the two velocity-write gains at 0.5, and single-head retention at 0.5. The terminal FFN consumes only the first three controls.
+All models have 24 layers, width 1024, intermediate width 3584, 16 query and eight KV heads of width 64, 500,000 RoPE base, QK RMSNorm and untied 128,256-row input and output weights. Vanilla, Block AttnRes and mHC use the original learned pre- and post-branch RMSNorms.
+
+Both Chord variants use the baseline's learned pre- and post-branch channel gains. Each head computes its lookahead, RMSNorm (ε = 1e-5) and pre-branch gain in FP32 with a single cast to BF16 at the branch input. The write kernel computes `post_gain * F / sqrt(mean(F²) + 0.05²)` per head before splitting the force along and across the velocity. This is the only branch-output normalization. Pre- and post-branch gains start at one and use the same Adam settings as Vanilla.
+
+Each head has its own spherical state. Position steps start at 0.05, the two velocity-write gains at 0.5, and single-head retention at 0.5. The terminal FFN consumes only the first three controls.
 
 ## Training and checkpoints
 
@@ -54,9 +58,13 @@ bash baselines/qwen3_340m/run.sh --method "$method" --lr-mult 0.5 --schedule-ste
 
 Only the historical long schedule can continue beyond 30% with a higher `--stop-step`. The short schedule finishes at 30%. The scoring entry point also works with `python -m swe_pretrain.score --submission baselines/qwen3_340m --ckpt CHECKPOINT --sessions "$DATA/dev/sessions.jsonl.gz" --out score.json --gpus 8`.
 
+New Chord checkpoints record `chord_norm_version=2`. For scoring and resume, unversioned Chord checkpoints retain the original intermediate BF16 roundings, FP32 machine epsilon for the lookahead RMSNorm and no post-branch gain.
+
 ## Bounded verification
 
-Each variant completed two global updates from the same full-mix windows, two official scoring passes on eight Dev sessions (including a session longer than the context), and a replay of update two from checkpoint one. The deterministic replay matched the uninterrupted loss, model tensors and optimizer state on all eight ranks. All five BPBs were finite and all causal, roundtrip and offset checks passed. The tests used eight H100 80GB GPUs. The following observations describe the second smoke update only. They include data loading and exclude evaluation and checkpoint writes.
+For Chord version 2, eight H100s passed the PyTorch reference checks for fused outputs and gradients and a 24-layer FSDP forward and backward at 256 tokens per rank. All 48 pre-branch and 48 post-branch gains received finite, nonzero gradients for each method. A separate two-layer synthetic test used compiled branches, 256-token sequences and the training optimizer. Reloading the first checkpoint reproduced the second loss and parameters exactly. On the original single-head checkpoint at step 18,496, the legacy path reproduced the original hidden states exactly on the sampled inputs.
+
+The original five variants (including version 1 of both Chord methods) completed two global updates from the same full-mix windows, two official scoring passes on eight Dev sessions (including a session longer than the context), and a replay of update two from checkpoint one. The deterministic replay matched the uninterrupted loss, model tensors and optimizer state on all eight ranks. All five BPBs were finite and all causal, roundtrip and offset checks passed. The tests used eight H100 80GB GPUs. The following observations describe the second smoke update only. They include data loading and exclude evaluation and checkpoint writes.
 
 | Method | Tokens/s (8 GPUs) | Peak training allocation per GPU |
 | --- | ---: | ---: |

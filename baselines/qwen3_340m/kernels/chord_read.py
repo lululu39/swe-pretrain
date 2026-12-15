@@ -6,6 +6,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 GATE_EPS = 1e-6
+LEGACY_NORM_EPS = 1.1920928955078125e-7
 
 
 @triton.jit
@@ -85,6 +86,7 @@ def _group_read_forward(
     W,
     SCALES,
     BIAS,
+    PRE,
     Q,
     C,
     ROWS,
@@ -94,6 +96,7 @@ def _group_read_forward(
     BT: tl.constexpr,
     BD: tl.constexpr,
     EPS: tl.constexpr,
+    NORM_EPS: tl.constexpr,
 ):
     row = tl.program_id(0) * BT + tl.arange(0, BT)
     lane = tl.arange(0, BD)
@@ -138,9 +141,14 @@ def _group_read_forward(
     tl.store(dest + 5, gt, row < ROWS)
     off = mu[:, None] * v
     inv = tl.rsqrt(1.0 + tl.sum(off * off, 1) / D)
-    q = ((h + off) * inv[:, None]).to(tl.bfloat16).to(tl.float32)
-    scale = 1.0 / tl.sqrt(tl.sum(q * q, 1) / D + 1.1920928955078125e-7)
-    tl.store(Q + ix, q * scale[:, None], mask)
+    q = (h + off) * inv[:, None]
+    if PRE is None:  # Preserve the original checkpoint's intermediate roundings.
+        q = q.to(tl.bfloat16).to(tl.float32)
+    scale = 1.0 / tl.sqrt(tl.sum(q * q, 1) / D + NORM_EPS)
+    normed = q * scale[:, None]
+    if PRE is not None:
+        normed *= tl.load(PRE + group * D + lane, lane < D, 0.0)[None, :]
+    tl.store(Q + ix, normed, mask)
 
 
 @triton.jit
@@ -150,6 +158,8 @@ def _group_read_backward(
     W,
     SCALES,
     C,
+    PRE,
+    DPRE,
     DQ,
     DC,
     DH,
@@ -162,6 +172,7 @@ def _group_read_backward(
     BT: tl.constexpr,
     BD: tl.constexpr,
     EPS: tl.constexpr,
+    NORM_EPS: tl.constexpr,
 ):
     row = tl.program_id(0) * BT + tl.arange(0, BT)
     lane = tl.arange(0, BD)
@@ -179,15 +190,19 @@ def _group_read_backward(
     off = mu[:, None] * v
     inv = tl.rsqrt(1.0 + tl.sum(off * off, 1) / D)
     raw = h + off
-    q = (raw * inv[:, None]).to(tl.bfloat16).to(tl.float32)
-    scale = 1.0 / tl.sqrt(tl.sum(q * q, 1) / D + 1.1920928955078125e-7)
+    q = raw * inv[:, None]
+    if PRE is None:
+        q = q.to(tl.bfloat16).to(tl.float32)
+    scale = 1.0 / tl.sqrt(tl.sum(q * q, 1) / D + NORM_EPS)
     normed = q * scale[:, None]
     dy = tl.load(DQ + ix, mask, 0.0).to(tl.float32)
-    dq = (
-        ((dy - normed * (tl.sum(dy * normed, 1) / D)[:, None]) * scale[:, None])
-        .to(tl.bfloat16)
-        .to(tl.float32)
-    )
+    if PRE is not None:
+        tile = (tl.program_id(0) * G + group) * D
+        tl.store(DPRE + tile + lane, tl.sum(dy * normed, 0), lane < D)
+        dy *= tl.load(PRE + group * D + lane, lane < D, 0.0)[None, :]
+    dq = (dy - normed * (tl.sum(dy * normed, 1) / D)[:, None]) * scale[:, None]
+    if PRE is None:
+        dq = dq.to(tl.bfloat16).to(tl.float32)
     direct = dq * inv[:, None]
     coeff = tl.sum(dq * raw, 1) / D * inv * inv * inv
     d_off = direct - off * coeff[:, None]
@@ -318,10 +333,11 @@ def _reduce_scale(
 
 class GroupedRead(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, h, v, weight, bias, scales):
+    def forward(ctx, h, v, weight, bias, scales, pre_gain, eps):
         h, v = h.contiguous(), v.contiguous()
         groups, count, d = weight.shape
         rows = h.numel() // (groups * d)
+        ctx.norm_eps = eps if pre_gain is not None else LEGACY_NORM_EPS
         q = torch.empty_like(h)
         c = weight.new_empty((*h.shape[:-1], 6))
         _group_read_forward[(triton.cdiv(rows, 4), groups)](
@@ -330,6 +346,7 @@ class GroupedRead(torch.autograd.Function):
             weight,
             scales,
             bias,
+            pre_gain,
             q,
             c,
             rows,
@@ -339,23 +356,28 @@ class GroupedRead(torch.autograd.Function):
             4,
             triton.next_power_of_2(d),
             GATE_EPS,
+            ctx.norm_eps,
         )
-        ctx.save_for_backward(h, v, weight, c, scales)
+        ctx.save_for_backward(h, v, weight, c, scales, pre_gain)
         return q, c
 
     @staticmethod
     def backward(ctx, gq, gc):
-        h, v, weight, c, scales = ctx.saved_tensors
+        h, v, weight, c, scales, pre_gain = ctx.saved_tensors
         groups, count, d = weight.shape
         rows = h.numel() // (groups * d)
         dh, dv = torch.empty_like(h), torch.empty_like(v)
         dz = weight.new_empty((rows, groups, count + 1))
-        _group_read_backward[(triton.cdiv(rows, 4), groups)](
+        tiles = triton.cdiv(rows, 4)
+        dpre = pre_gain.new_empty((tiles, groups * d)) if pre_gain is not None else None
+        _group_read_backward[(tiles, groups)](
             h,
             v,
             weight,
             scales,
             c,
+            pre_gain,
+            dpre,
             gq.contiguous(),
             gc.contiguous(),
             dh,
@@ -368,6 +390,7 @@ class GroupedRead(torch.autograd.Function):
             4,
             triton.next_power_of_2(d),
             GATE_EPS,
+            ctx.norm_eps,
         )
         chunk, cols = 256, 64
         splits, tiles = triton.cdiv(rows, chunk), triton.cdiv(d, cols)
@@ -400,4 +423,4 @@ class GroupedRead(torch.autograd.Function):
         _reduce_scale[(scales.size(1), groups)](
             sp, ds, tiles, count, scales.size(1), triton.next_power_of_2(tiles * count)
         )
-        return dh, dv, dw, db, ds
+        return dh, dv, dw, db, ds, dpre.sum(0) if dpre is not None else None, None

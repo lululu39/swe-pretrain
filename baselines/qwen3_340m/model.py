@@ -73,21 +73,14 @@ class ChordSite(nn.Module):
             if len(self.weights) == 4:
                 b[:, 3].copy_(b.new_tensor([math.log(p / (1 - p)) for p in BETA]))
 
-    def forward(self, h, v):
+    def forward(self, h, v, pre_gain, eps):
         heads = len(self.weights)
         return GroupedRead.apply(h, v, torch.stack(list(self.weights)),
-                                 self.bias.view(heads, -1), self.scales.view(heads, -1))
-
-
-def pre(x, gain, eps, chord):
-    # The Chord read kernel already normalizes each head's lookahead.
-    if chord:
-        return (x.float() * gain).to(x.dtype)
-    return base.rms_norm(x, gain, eps)
+                                 self.bias.view(heads, -1), self.scales.view(heads, -1), pre_gain, eps)
 
 
 def qkv(block, x, cos, sin, chord):
-    h = pre(x, block.input_layernorm, block.eps, chord)
+    h = x if chord else base.rms_norm(x, block.input_layernorm, block.eps)
     return base.project_qkv(h, block.q_proj.weight, block.k_proj.weight, block.v_proj.weight,
                             block.q_norm, block.k_norm, cos, sin, block.H, block.KV, block.hd, block.eps)
 
@@ -98,7 +91,7 @@ def attention_out(block, o, chord):
 
 
 def mlp(block, x, chord):
-    h = pre(x, block.post_attention_layernorm, block.eps, chord)
+    h = x if chord else base.rms_norm(x, block.post_attention_layernorm, block.eps)
     gated = F.silu(F.linear(h, block.gate_proj.weight.to(h.dtype))) * F.linear(h, block.up_proj.weight.to(h.dtype))
     m = F.linear(gated, block.down_proj.weight.to(h.dtype))
     return m if chord else base.rms_norm(m, block.post_mlp_layernorm, block.eps)
@@ -109,19 +102,22 @@ def depth_read(partial, history, ones, query):
 
 
 class Qwen3(base.Qwen3):
-    def __init__(self, method, config=CONFIG):
+    def __init__(self, method, config=CONFIG, *, chord_norm_version=2):
         if method not in METHODS:
             raise ValueError(method)
         super().__init__(config)
         self.method = method
         self.deterministic = False
         self.chord = method in ("chord", "chord_multihead")
+        if self.chord and chord_norm_version not in (1, 2):
+            raise ValueError(f"Unknown Chord normalization version {chord_norm_version}")
+        self.chord_norm_version = chord_norm_version if self.chord else None
         self.groups = 4 if method == "chord_multihead" else 1
         width = config["hidden"]
         for i, block in enumerate(self.layers):
             if self.chord:
-                # Remove only the two post-branch gains. Soft Force consumes the raw projection.
-                del block.post_attn_layernorm, block.post_mlp_layernorm
+                if self.chord_norm_version == 1:
+                    del block.post_attn_layernorm, block.post_mlp_layernorm
                 block.sites = nn.ModuleList(ChordSite(width, self.groups, i == len(self.layers) - 1 and j == 1)
                                             for j in range(2))
             elif method == "mhc":
@@ -163,8 +159,12 @@ class Qwen3(base.Qwen3):
         for i, block in enumerate(self.layers):
             for j in range(2):
                 if self.chord:
-                    read, controls = block.sites[j](h, v)
+                    pre = block.input_layernorm if j == 0 else block.post_attention_layernorm
+                    legacy = self.chord_norm_version == 1
+                    read, controls = block.sites[j](h, v, None if legacy else pre, block.eps)
                     read = read.flatten(-2)
+                    if legacy:
+                        read = (read.float() * pre).to(read.dtype)
                 elif self.method == "mhc":
                     read, residual, post = mhc.read(block.sites[j], streams)
                     read = read.squeeze(0)
@@ -184,7 +184,8 @@ class Qwen3(base.Qwen3):
                 else:
                     out = self.mlp(block, read, self.chord)
                 if self.chord:
-                    h, v = SoftUpdateWrite.apply(h, v, out.view_as(h), controls)
+                    post = None if legacy else (block.post_attn_layernorm if j == 0 else block.post_mlp_layernorm)
+                    h, v = SoftUpdateWrite.apply(h, v, out.view_as(h), controls, post)
                 elif self.method == "mhc":
                     streams = mhc.write(residual, out[None], post)
                 elif self.method == "attnres" and boundary:
@@ -222,7 +223,7 @@ def load(out_dir, device):
     from tokenizers import Tokenizer
     root = Path(out_dir)
     cfg = json.loads((root / "config.json").read_text())
-    model = Qwen3(cfg["method"], cfg["model"]).to(device)
+    model = Qwen3(cfg["method"], cfg["model"], chord_norm_version=cfg.get("chord_norm_version", 1)).to(device)
     model.load_state_dict(torch.load(root / "model.pt", map_location=device, weights_only=True))
     tok = Tokenizer.from_file(str(root / "tokenizer.json"))
     return Scorer(model.eval(), tok, torch.device(device), model.c["seq_len"])

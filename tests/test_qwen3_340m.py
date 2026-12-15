@@ -18,6 +18,16 @@ class ResidualRecipe(unittest.TestCase):
         self.assertAlmostEqual(recipe.lr_factor(18495, STEPS), (STEPS - 18495) / (STEPS - 12331))
         self.assertEqual(recipe.lr_factor(STEPS, STEPS), 0.)
 
+    def test_chord_checkpoint_versions(self):
+        for method, size in (("chord", 602_801_580), ("chord_multihead", 602_802_864)):
+            with torch.device("meta"):
+                current = Qwen3(method)
+                old = Qwen3(method, chord_norm_version=1)
+            self.assertEqual(sum(p.numel() for p in current.parameters()), size)
+            self.assertEqual(sum(p.numel() for p in old.parameters()), size - 48 * 1024)
+            self.assertEqual(set(current.state_dict()) - set(old.state_dict()),
+                             {f"layers.{i}.post_{branch}_layernorm" for i in range(24) for branch in ("attn", "mlp")})
+
     def test_learning_rate_multiplier(self):
         for step in (0, 12330, 18495, STEPS):
             factor = recipe.lr_factor(step, STEPS)
@@ -42,10 +52,7 @@ class ResidualRecipe(unittest.TestCase):
                 m.init_weights(0)
                 params = dict(m.named_parameters())
                 for name, weight in ref.named_parameters():
-                    if m.chord and name.endswith(("post_attn_layernorm", "post_mlp_layernorm")):
-                        self.assertNotIn(name, params)
-                    else:
-                        self.assertTrue(torch.equal(weight, params[name]), name)
+                    self.assertTrue(torch.equal(weight, params[name]), name)
                 opt = recipe.MuonH(m)
                 self.assertIs(opt.head, m.lm_head.weight)
                 enrolled = opt.muon + [opt.head] + opt.adam_params
@@ -62,6 +69,10 @@ class ResidualRecipe(unittest.TestCase):
                     if "quer" in key:
                         self.assertEqual(p.count_nonzero(), 0)
                 if m.chord:
+                    for block in m.layers:
+                        for gain in (block.post_attn_layernorm, block.post_mlp_layernorm):
+                            self.assertIn(gain, set(opt.adam_params))
+                            self.assertTrue(torch.all(gain == 1))
                     b = m.layers[0].sites[0].bias.view(m.groups, 6)
                     torch.testing.assert_close(b[:, 3].sigmoid(), b.new_tensor(BETA if m.groups == 4 else [.5]))
                     self.assertEqual(m.layers[-1].sites[1].count, 3)
@@ -101,28 +112,38 @@ class ResidualKernels(unittest.TestCase):
             den = direction.square().mean(-1, keepdim=True).clamp_min(1e-12)
             return (x * direction).mean(-1, keepdim=True) / den * direction
 
-        for heads in (1, 4):
-            site = ChordSite(1024, heads, False).to(device)
+        for heads, terminal, legacy in ((1, False, False), (4, False, False), (4, True, False), (1, False, True)):
+            site = ChordSite(1024, heads, terminal).to(device)
             with torch.no_grad():
                 site.reset(gen)
-                site.bias.view(heads, 6)[:, 4].fill_(.6)
+                if not terminal:
+                    site.bias.view(heads, 6)[:, 4].fill_(.6)
                 site.scales.fill_(.1)
             h, v, force = [sample((67, heads, 1024 // heads)) for _ in range(3)]
             with torch.no_grad():
                 v[0].zero_()
                 force[1].zero_()
-            read, control = site(h, v)
-            actual = (read, control, *SoftUpdateWrite.apply(h, v, force, control))
+                h[0].mul_(.01)  # Make the RMSNorm epsilon visible.
+            pre, post = [torch.rand(1024, device=device, generator=gen).add_(.5).requires_grad_() for _ in range(2)]
+            read, control = site(h, v, None if legacy else pre, CONFIG["eps"])
+            actual = (read, control, *SoftUpdateWrite.apply(h, v, force, control, None if legacy else post))
             x, u = h.float(), v.float()
             gate = x * (x.square().mean(-1, keepdim=True) + 1e-6).rsqrt()
             z = torch.einsum("nhd,hkd->nhk", gate, torch.stack(list(site.weights)))
-            z = site.bias.view(heads, 6) + z * site.scales.view(heads, 3)[:, [0, 1, 1, 2, 2, 2]]
-            c = torch.cat((z[..., :1], F.softplus(z[..., 1:3]), z[..., 3:4].sigmoid(), z[..., 4:]), -1)
+            groups = [0, 1, 1, 2, 2, 2][:site.count]
+            z = site.bias.view(heads, -1) + z * site.scales.view(heads, -1)[:, groups]
+            tail = torch.full_like(z, .5) if terminal else torch.cat((z[..., 3:4].sigmoid(), z[..., 4:]), -1)
+            c = torch.cat((z[..., :1], F.softplus(z[..., 1:3]), tail), -1)
             mu, perp, par, beta, gp, gt = c.split(1, -1)
             offset = mu * u
-            lookahead = ((x + offset) * (1 + offset.square().mean(-1, keepdim=True)).rsqrt()).bfloat16()
-            query = F.rms_norm(lookahead.float(), (lookahead.size(-1),), eps=1.1920928955078125e-7)
+            lookahead = (x + offset) * (1 + offset.square().mean(-1, keepdim=True)).rsqrt()
             delta = force.float() * (force.float().square().mean(-1, keepdim=True) + .05**2).rsqrt()
+            if legacy:
+                query = F.rms_norm(lookahead.bfloat16().float(), (lookahead.size(-1),))
+            else:
+                query = F.rms_norm(lookahead, (lookahead.size(-1),), eps=1e-5) * pre.view(heads, -1)
+                delta = delta * post.view(heads, -1)
+                self.assertLess((read != query.bfloat16()).float().mean(), .001)
             pos = x + perp * delta + (par - perp) * project(delta, u)
             pos = pos * pos.square().mean(-1, keepdim=True).clamp_min(1e-12).rsqrt()
 
@@ -134,6 +155,8 @@ class ResidualKernels(unittest.TestCase):
             expected = (query.bfloat16(), c, pos.bfloat16(), new_v.bfloat16())
             seeds = [torch.randn_like(y) for y in actual]
             args = [h, v, force, *site.parameters()]
+            if not legacy:
+                args.extend([pre, post])
             ga = torch.autograd.grad(actual, args, seeds)
             gb = torch.autograd.grad(expected, args, seeds)
             for a, b in zip((*actual, *ga), (*expected, *gb), strict=True):
