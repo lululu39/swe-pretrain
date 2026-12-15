@@ -1,6 +1,6 @@
 # Qwen3-340M matched comparison with a complete 19.39B-token LR schedule
 
-Training started on 2026-12-14 at 09:13:21 Beijing time on eight H100 GPUs. The five SWE methods start from scratch on [revision e7d7d32](https://github.com/lululu39/swe-pretrain/commit/e7d7d32c873c4a8d081a3571c422e0de7a62e5fc). Their W&B group is `Qwen3-340M-19B-full-decay-lr0.5-s0`. The [earlier partial-schedule runs](2026-12-13-qwen3-340m-residuals.md) are separate.
+Training started on 2026-12-14 at 09:13:21 Beijing time on eight H100 GPUs. The original plan specified five SWE runs from scratch on [revision e7d7d32](https://github.com/lululu39/swe-pretrain/commit/e7d7d32c873c4a8d081a3571c422e0de7a62e5fc). Their W&B group is `Qwen3-340M-19B-full-decay-lr0.5-s0`. The [earlier partial-schedule runs](2026-12-13-qwen3-340m-residuals.md) are separate.
 
 | Order | Method | W&B run ID | Start | Planned end |
 | ---: | --- | --- | ---: | ---: |
@@ -10,6 +10,12 @@ Training started on 2026-12-14 at 09:13:21 Beijing time on eight H100 GPUs. The 
 | 4 | Four-head group-local ChordRes | `3ef3342e` | 0 | 18,496 |
 | 5 | mHC | `4e38d015` | 0 | 18,496 |
 | 6 | NextTransformer dense fixed-recursive mHC | `4ecba82f` | 33,500 | 46,875 |
+
+## Chord normalization update
+
+On 2026-12-15 at 21:07 Beijing time, the pending four-head ChordRes job was pinned to [revision 6bc48ee](https://github.com/lululu39/swe-pretrain/commit/6bc48ee4fb59a6efd9c544938096338ba4675388). Its W&B ID and position in the queue are unchanged. All other jobs retain their original revisions. Block AttnRes continued uninterrupted through the queue update.
+
+The completed single-head run uses version 1. The pending four-head run uses version 2 with per-channel post-branch gains, FP32 lookahead normalization and gain application, and the baseline pre-branch ε of 1e-5. Soft Force retains τ = 0.05. The added 49,152 gains bring the four-head model to 602,802,864 parameters (340,134,576 excluding embeddings). A comparison of these two runs includes both the head layout and the normalization changes.
 
 ## Shared SWE settings
 
