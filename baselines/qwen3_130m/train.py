@@ -207,9 +207,12 @@ _adamh_c = _adamh
 
 
 class MuonH:
-    def __init__(self, model, momentum=0.95, beta1=0.9, beta2=0.98, eps=1e-20, max_grad_norm=1.0):
+    def __init__(self, model, momentum=0.95, beta1=0.9, beta2=0.98, eps=1e-20, max_grad_norm=1.0,
+                 *, adam_matrices=()):
         self.m, self.b1, self.b2, self.eps, self.mgn = momentum, beta1, beta2, eps, max_grad_norm
-        mats = [p for blk in model.layers for n, p in blk.named_parameters() if p.ndim == 2]
+        # Optional matrix exceptions use the existing Adam group in model order.
+        adam_matrices = set(adam_matrices)
+        mats = [p for blk in model.layers for p in blk.parameters() if p.ndim == 2 and p not in adam_matrices]
         self.muon = mats
         self.buf = [torch.zeros_like(p) for p in mats]
         # batch matrices by orientation-normalized shape [r <= c]
@@ -219,7 +222,9 @@ class MuonH:
             self.groups.setdefault(key, []).append(i)
         self.head = model.lm_head.weight
         self.h_mu, self.h_nu, self.t = torch.zeros_like(self.head), torch.zeros_like(self.head), 0
-        self.adam_params = [model.embed.weight] + [p for p in model.parameters() if p.ndim == 1]
+        self.adam_params = [model.embed.weight] + [
+            p for p in model.parameters() if p.ndim == 1 or p in adam_matrices
+        ]
         n_all = sum(p.numel() for p in model.parameters())
         assert sum(p.numel() for p in self.muon + [self.head] + self.adam_params) == n_all
         self.adam = torch.optim.Adam(self.adam_params, lr=0.0, betas=(beta1, beta2), eps=eps, weight_decay=0.0,

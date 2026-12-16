@@ -4,7 +4,7 @@ import unittest
 import torch
 
 from baselines.qwen3_340m.model import CONFIG, METHODS, BETA, Qwen3, base
-from baselines.qwen3_340m.train import BATCH, CONTEXT, MILESTONES, STEPS, TOKENS, learning_rates, recipe
+from baselines.qwen3_340m.train import BATCH, CONTEXT, MILESTONES, STEPS, TOKENS, initialize_training, learning_rates, recipe
 
 
 class ResidualRecipe(unittest.TestCase):
@@ -41,6 +41,34 @@ class ResidualRecipe(unittest.TestCase):
             muonh, adam = learning_rates(step, .5, end)
             self.assertAlmostEqual(muonh, .01 * factor)
             self.assertAlmostEqual(adam, .004 * factor)
+
+    def test_zero_adam_moves_only_four_head_projections(self):
+        small = dict(CONFIG, hidden=64, layers=3, vocab=128, inter=128, heads=4, kv_heads=2, head_dim=16)
+        control = Qwen3("chord_multihead", small)
+        original = initialize_training(control)
+        model = Qwen3("chord_multihead", small)
+        opt = initialize_training(model, chord_w_zero_adam=True)
+        reference = dict(control.named_parameters())
+        weights = {p for block in model.layers for site in block.sites for p in site.weights}
+        self.assertEqual(len(weights), 2 * small["layers"] * 4)
+        enrolled = opt.muon + [opt.head] + opt.adam_params
+        self.assertEqual(len(enrolled), len(set(enrolled)))
+        self.assertEqual(set(enrolled), set(model.parameters()))
+        self.assertEqual(len(opt.adam_params), len(original.adam_params) + len(weights))
+        for name, p in model.named_parameters():
+            ref = reference[name]
+            if p in weights:
+                self.assertIn(ref, set(original.muon))
+                self.assertIn(p, set(opt.adam_params))
+                self.assertEqual(p.shape, ref.shape)
+                self.assertEqual(p.count_nonzero(), 0)
+                self.assertGreater(ref.count_nonzero(), 0)
+            else:
+                self.assertTrue(torch.equal(p, ref), name)
+                self.assertEqual(p in set(opt.adam_params), ref in set(original.adam_params))
+        attn = initialize_training(Qwen3("attnres", small))
+        for field in ("betas", "eps", "weight_decay", "fused"):
+            self.assertEqual(opt.adam.param_groups[0][field], attn.adam.param_groups[0][field])
 
     def test_optimizer_ownership_and_initialization(self):
         small = dict(CONFIG, hidden=64, layers=3, vocab=128, inter=128, heads=4, kv_heads=2, head_dim=16)

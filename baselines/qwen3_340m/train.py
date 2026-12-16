@@ -27,6 +27,8 @@ RANKS = 8
 def options():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--method", required=True, choices=METHODS)
+    parser.add_argument("--chord-w-zero-adam", action="store_true",
+                        help="Initialize four-head Chord projections at zero and train them with the query Adam group")
     parser.add_argument("--data", required=True, type=Path, help="Root containing train, dev and tokenizer")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--resume", type=Path, help="Completed checkpoint directory")
@@ -37,6 +39,8 @@ def options():
                         help="Absolute end step. Extending past 30%% requires a checkpoint at or beyond 30%%.")
     parser.add_argument("--smoke", action="store_true", help="Two full updates on public data, scoring eight dev sessions")
     args = parser.parse_args()
+    if args.chord_w_zero_adam and args.method != "chord_multihead":
+        parser.error("--chord-w-zero-adam requires --method chord_multihead")
     if not 1 <= args.stop_step <= args.schedule_steps <= STEPS:
         parser.error("stop step outside the schedule")
     if not np.isfinite(args.lr_mult) or args.lr_mult <= 0:
@@ -191,6 +195,20 @@ def update(model, opt, loader, rope, rates, device):
     return total / len(windows), norms
 
 
+@torch.no_grad()
+def initialize_training(model, *, chord_w_zero_adam=False):
+    model.init_weights(SEED)
+    if not chord_w_zero_adam:
+        return recipe.MuonH(model)
+    if model.method != "chord_multihead" or model.chord_norm_version != 2:
+        raise ValueError("Zero-init Adam requires four-head Chord with version 2 normalization")
+    # Keep every original RNG draw. Zero only W and never give it to norm-preserving MuonH.
+    weights = [w for block in model.layers for site in block.sites for w in site.weights]
+    for w in weights:
+        w.zero_()
+    return recipe.MuonH(model, adam_matrices=weights)
+
+
 def train(args, rank, device):
     torch.manual_seed(SEED)
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -198,13 +216,19 @@ def train(args, rank, device):
     identity = dict(method=args.method, model=CONFIG, seed=SEED, data_seed=42 + SEED, data=data,
                     batch=BATCH, context=CONTEXT, world_size=RANKS,
                     schedule_steps=args.schedule_steps, lr_mult=args.lr_mult, decay=.8, smoke=args.smoke)
+    zero_adam = args.chord_w_zero_adam
     if args.resume:
         record = json.loads((args.resume / "config.json").read_text())
+        if zero_adam and not record.get("chord_w_zero_adam"):
+            raise ValueError("Cannot change Chord projection grouping on resume")
+        zero_adam = record.get("chord_w_zero_adam", False)
         model = Qwen3(args.method, chord_norm_version=record.get("chord_norm_version", 1))
         head_seed = record.get("lm_head_seed")
     else:
         model = Qwen3(args.method)
         head_seed = model.lm_head_seed(SEED)
+    if zero_adam:
+        identity["chord_w_zero_adam"] = True
     if head_seed is not None:
         identity["lm_head_seed"] = head_seed
     if model.chord and model.chord_norm_version != 1:
@@ -212,8 +236,7 @@ def train(args, rank, device):
     experiment = dict(identity=identity, tokenizer=args.data / "tokenizer/tokenizer.json")
     model.to(device)
     model.deterministic = args.smoke
-    model.init_weights(SEED)
-    opt = recipe.MuonH(model)
+    opt = initialize_training(model, chord_w_zero_adam=zero_adam)
     start = restore(args.resume, identity, model, opt, rank, device) if args.resume else 0
     stop = 2 if args.smoke else args.stop_step
     if start >= stop or (stop > MILESTONES[-1] and start < MILESTONES[-1]):
