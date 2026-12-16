@@ -15,7 +15,9 @@ from baselines.qwen3_340m.kernels.chord_read import GroupedRead
 from baselines.qwen3_340m.kernels.chord_write import SoftUpdateWrite
 
 CONFIG = dict(base.CONFIG, hidden=1024, inter=3584, layers=24, heads=16, kv_heads=8)
-METHODS = ("vanilla", "attnres", "mhc", "chord", "chord_multihead")
+PHASE_METHODS = ("chord_phase", "chord_phase_sw2")
+METHODS = ("vanilla", "attnres", "mhc", "chord", "chord_multihead", *PHASE_METHODS)
+BLOCK_LAYERS = 3
 BETA = (.2, .4, .6, .8)
 INIT_STD = .006
 
@@ -52,18 +54,24 @@ class HyperConnection(nn.Module):
 
 class ChordSite(nn.Module):
     """One matrix per local head so MuonH normalizes each projection independently."""
-    def __init__(self, width, heads, terminal):
+    def __init__(self, width, heads, terminal=False, *, readout=False, window=False):
         super().__init__()
-        self.count = 3 if terminal else 6
+        self.count = 1 if readout else (3 if terminal else 6)
+        self.query = nn.Parameter(torch.zeros(width)) if window else None
         self.weights = nn.ParameterList(
             nn.Parameter(torch.empty(self.count, width // heads)) for _ in range(heads)
         )
         self.bias = nn.Parameter(torch.empty(heads * self.count))
-        self.scales = nn.Parameter(torch.empty(heads * (2 if terminal else 3)))
+        self.scales = nn.Parameter(torch.empty(heads * (1 if readout else 2 if terminal else 3)))
 
-    def reset(self, generator):
-        for weight in self.weights:
-            nn.init.normal_(weight, std=INIT_STD, generator=generator)
+    def reset(self, generator, *, extend_terminal=False):
+        # Preserve the original three terminal rows for every head before drawing
+        # the additional velocity controls consumed by the phase readout.
+        for rows in ([slice(3), slice(3, None)] if extend_terminal else [slice(None)]):
+            for weight in self.weights:
+                nn.init.normal_(weight[rows], std=INIT_STD, generator=generator)
+        if self.query is not None:
+            self.query.zero_()
         self.scales.fill_(.01)
         b = self.bias.view(-1, self.count)
         b.zero_()
@@ -73,10 +81,11 @@ class ChordSite(nn.Module):
             if len(self.weights) == 4:
                 b[:, 3].copy_(b.new_tensor([math.log(p / (1 - p)) for p in BETA]))
 
-    def forward(self, h, v, pre_gain, eps):
+    def forward(self, h, v, pre_gain, eps, history=()):
         heads = len(self.weights)
         return GroupedRead.apply(h, v, torch.stack(list(self.weights)),
-                                 self.bias.view(heads, -1), self.scales.view(heads, -1), pre_gain, eps)
+                                 self.bias.view(heads, -1), self.scales.view(heads, -1),
+                                 pre_gain, eps, self.query, *history)
 
 
 def qkv(block, x, cos, sin, chord):
@@ -108,29 +117,38 @@ class Qwen3(base.Qwen3):
         super().__init__(config)
         self.method = method
         self.deterministic = False
-        self.chord = method in ("chord", "chord_multihead")
+        self.phase = method in PHASE_METHODS
+        self.sw2 = method == "chord_phase_sw2"
+        self.chord = self.phase or method in ("chord", "chord_multihead")
+        if self.phase and chord_norm_version != 2:
+            raise ValueError("Phase Read requires Chord normalization version 2")
         if self.chord and chord_norm_version not in (1, 2):
             raise ValueError(f"Unknown Chord normalization version {chord_norm_version}")
         self.chord_norm_version = chord_norm_version if self.chord else None
-        self.groups = 4 if method == "chord_multihead" else 1
+        self.groups = 4 if self.phase or method == "chord_multihead" else 1
         width = config["hidden"]
         for i, block in enumerate(self.layers):
             if self.chord:
                 if self.chord_norm_version == 1:
                     del block.post_attn_layernorm, block.post_mlp_layernorm
-                block.sites = nn.ModuleList(ChordSite(width, self.groups, i == len(self.layers) - 1 and j == 1)
-                                            for j in range(2))
+                block.sites = nn.ModuleList(
+                    ChordSite(width, self.groups, terminal=not self.phase and i == len(self.layers) - 1 and j == 1,
+                              window=self.sw2 and 2 * i + j > 0)
+                    for j in range(2)
+                )
             elif method == "mhc":
                 block.sites = nn.ModuleList(HyperConnection(width, 2 * i + j) for j in range(2))
             elif method == "attnres":
                 block.queries = nn.ParameterList(nn.Parameter(torch.zeros(width)) for _ in range(2))
         if method == "attnres":
             self.final_query = nn.Parameter(torch.zeros(width))
+        if self.phase:
+            self.layers[-1].phase_read = ChordSite(width, self.groups, readout=True, window=self.sw2)
         self.qkv, self.attention_out, self.mlp = qkv, attention_out, mlp
 
     def lm_head_seed(self, seed):
         # Keep the backbone and residual generators at seed and seed + 1.
-        return seed + 2 if self.method == "chord_multihead" and self.chord_norm_version == 2 else None
+        return seed + 2 if self.groups == 4 and self.chord_norm_version == 2 else None
 
     @torch.no_grad()
     def init_weights(self, seed):
@@ -147,11 +165,16 @@ class Qwen3(base.Qwen3):
         gen = torch.Generator(device=self.norm.device).manual_seed(seed + 1)
         for block in self.layers:
             for site in getattr(block, "sites", ()):
-                site.reset(gen)
+                if self.phase and site is self.layers[-1].sites[1]:
+                    site.reset(gen, extend_terminal=True)
+                else:
+                    site.reset(gen)
             for query in getattr(block, "queries", ()):
                 query.zero_()
         if self.method == "attnres":
             self.final_query.zero_()
+        if self.phase:
+            self.layers[-1].phase_read.reset(gen)
 
     def compile_branches(self):
         self.qkv, self.attention_out, self.mlp = (torch.compile(f, dynamic=False)
@@ -163,6 +186,7 @@ class Qwen3(base.Qwen3):
             h = x.unflatten(-1, (self.groups, -1)).float()
             h = (h * h.square().mean(-1, keepdim=True).clamp_min(1e-12).rsqrt()).to(x.dtype)
             v = torch.zeros_like(h)
+            history = ()
         elif self.method == "mhc":
             streams = x[None, :, None].expand(-1, -1, 4, -1)
         elif self.method == "attnres":
@@ -173,7 +197,11 @@ class Qwen3(base.Qwen3):
                 if self.chord:
                     pre = block.input_layernorm if j == 0 else block.post_attention_layernorm
                     legacy = self.chord_norm_version == 1
-                    read, controls = block.sites[j](h, v, None if legacy else pre, block.eps)
+                    read, controls = block.sites[j](h, v, None if legacy else pre, block.eps, history)
+                    if self.sw2 and j == 0 and i % BLOCK_LAYERS == 0:
+                        # Promote h only after its last read as the current position.
+                        # Out-of-place writes keep both snapshots live without copying.
+                        history = (h, *history[:1])
                     read = read.flatten(-2)
                     if legacy:
                         read = (read.float() * pre).to(read.dtype)
@@ -182,7 +210,7 @@ class Qwen3(base.Qwen3):
                     read = read.squeeze(0)
                 elif self.method == "attnres":
                     read = depth_read(x, history, ones, block.queries[j])
-                    boundary = j == 0 and i % 3 == 0  # eight groups of three transformer blocks
+                    boundary = j == 0 and i % BLOCK_LAYERS == 0  # eight groups of three transformer blocks
                     if boundary:
                         history = torch.cat((history, x[:, None]), dim=1)
                 else:
@@ -204,6 +232,10 @@ class Qwen3(base.Qwen3):
                     x = out
                 else:
                     x = x + out
+        if self.phase:
+            # One more per-head lookahead, using the existing final gain exactly once.
+            read, _ = self.layers[-1].phase_read(h, v, self.norm, self.c["eps"], history)
+            return read.flatten(-2)
         if self.chord:
             x = h.flatten(-2)
         elif self.method == "mhc":

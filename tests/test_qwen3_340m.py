@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from baselines.qwen3_340m.model import CONFIG, METHODS, BETA, Qwen3, base
+from baselines.qwen3_340m.model import BETA, CONFIG, METHODS, PHASE_METHODS, Qwen3, base
 from baselines.qwen3_340m.train import BATCH, CONTEXT, MILESTONES, STEPS, TOKENS, initialize_training, learning_rates, recipe
 
 
@@ -77,6 +77,29 @@ class ResidualRecipe(unittest.TestCase):
         for field in ("betas", "eps", "weight_decay", "fused"):
             self.assertEqual(opt.adam.param_groups[0][field], attn.adam.param_groups[0][field])
 
+    def test_phase_additions_preserve_the_four_head_baseline(self):
+        cfg = dict(CONFIG, hidden=64, layers=4, vocab=128, inter=128, heads=4, kv_heads=2, head_dim=16)
+        old, phase, sw = [Qwen3(name, cfg) for name in ("chord_multihead", *PHASE_METHODS)]
+        for model in (old, phase, sw):
+            model.init_weights(0)
+            self.assertEqual(model.lm_head_seed(0), 2)
+        for name, p in old.named_parameters():
+            new = phase.get_parameter(name)
+            if name.startswith("layers.3.sites.1."):
+                if p.ndim == 2:
+                    new = new[:3]
+                else:
+                    new = new.view(4, -1)[:, :p.numel() // 4].reshape_as(p)
+            self.assertTrue(torch.equal(p, new), name)
+        for name, p in phase.named_parameters():
+            self.assertTrue(torch.equal(p, sw.get_parameter(name)), name)
+        self.assertEqual(sw.layers[-1].phase_read.count, 1)
+        self.assertIsNone(sw.layers[0].sites[0].query)
+        self.assertEqual(sum(n.endswith(".query") for n, _ in sw.named_parameters()), 2 * cfg["layers"])
+        with torch.device("meta"):
+            for method, count in zip(PHASE_METHODS, (602_806_984, 602_856_136), strict=True):
+                self.assertEqual(sum(p.numel() for p in Qwen3(method).parameters()), count)
+
     def test_optimizer_ownership_and_initialization(self):
         small = dict(CONFIG, hidden=64, layers=3, vocab=128, inter=128, heads=4, kv_heads=2, head_dim=16)
         ref = base.Qwen3(small)
@@ -87,7 +110,7 @@ class ResidualRecipe(unittest.TestCase):
                 m.init_weights(0)
                 params = dict(m.named_parameters())
                 for name, weight in ref.named_parameters():
-                    if method == "chord_multihead" and name == "lm_head.weight":
+                    if m.groups == 4 and name == "lm_head.weight":
                         gen = torch.Generator().manual_seed(2)
                         z = torch.nn.init.trunc_normal_(torch.empty_like(weight), 0., 1., -3., 3., generator=gen)
                         self.assertTrue(torch.equal(params[name], z / small["hidden"] ** .5))
@@ -116,7 +139,7 @@ class ResidualRecipe(unittest.TestCase):
                             self.assertTrue(torch.all(gain == 1))
                     b = m.layers[0].sites[0].bias.view(m.groups, 6)
                     torch.testing.assert_close(b[:, 3].sigmoid(), b.new_tensor(BETA if m.groups == 4 else [.5]))
-                    self.assertEqual(m.layers[-1].sites[1].count, 3)
+                    self.assertEqual(m.layers[-1].sites[1].count, 6 if m.phase else 3)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA BF16 and the Hopper kernels")
@@ -203,3 +226,75 @@ class ResidualKernels(unittest.TestCase):
             for a, b in zip((*actual, *ga), (*expected, *gb), strict=True):
                 self.assertTrue(torch.isfinite(a).all())
                 self.assertLess((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-6), .025)
+
+    def test_phase_and_sw2_against_autograd(self):
+        from torch.nn import functional as F
+        from baselines.qwen3_340m.model import ChordSite
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        gen = torch.Generator(device=device).manual_seed(158)
+        for readout, n in ((True, 0), (True, 1), (True, 2), (False, 1), (False, 2)):
+            site = ChordSite(1024, 4, readout=readout, window=n > 0).to(device)
+            with torch.no_grad():
+                site.reset(gen)
+                site.scales.fill_(.4)
+                site.bias.view(4, -1)[:, 0].fill_(.3)
+                if n:
+                    site.query.normal_(std=.035, generator=gen)
+            # Odd token count and unequal source norms exercise masking and the key VJP.
+            h, v, *snapshots = [torch.randn((257, 4, 256), device=device, dtype=torch.bfloat16,
+                                            generator=gen).mul_(i + 1).requires_grad_() for i in range(2 + n)]
+            gain = torch.rand(1024, device=device, generator=gen).add_(.5).requires_grad_()
+            result, ctrl = site(h, v, gain, CONFIG["eps"], snapshots)
+            x = h.float()
+            gates = F.rms_norm(x, (256,), eps=1e-6)
+            groups = [0, 1, 1, 2, 2, 2][:site.count]
+            z = torch.einsum("nhd,hkd->nhk", gates, torch.stack(list(site.weights)))
+            z = site.bias.view(4, -1) + z * site.scales.view(4, -1)[:, groups]
+            expected_ctrl = z if readout else torch.cat(
+                (z[..., :1], F.softplus(z[..., 1:3]), z[..., 3:4].sigmoid(), z[..., 4:]), -1)
+            if n:
+                src = torch.stack([h, *snapshots], 1).flatten(-2).float()
+                score = (F.rms_norm(src, (1024,), eps=torch.finfo(torch.float32).eps) * site.query).sum(-1)
+                x = (score.softmax(1)[..., None] * src).sum(1).view_as(x)
+            offset = z[..., :1] * v.float()
+            preview = (x + offset) * (1 + offset.square().mean(-1, keepdim=True)).rsqrt()
+            ref = (F.rms_norm(preview, (256,), eps=CONFIG["eps"]) * gain.view(4, -1)).bfloat16()
+            torch.testing.assert_close(ctrl, expected_ctrl, rtol=2e-5, atol=1e-6)
+            self.assertLess((result != ref).float().mean(), .001)
+            inputs = (h, v, *snapshots, gain, *site.parameters())
+            outputs = (result,) if readout else (result, ctrl)
+            targets = (ref,) if readout else (ref, expected_ctrl)
+            seeds = [torch.randn_like(t) for t in outputs]
+            actual = torch.autograd.grad(outputs, inputs, seeds)
+            expected = torch.autograd.grad(targets, inputs, seeds)
+            for a, b in zip(actual, expected, strict=True):
+                err = (a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-6)
+                self.assertLess(err, .01, (readout, n, a.shape, err))
+
+    @torch.no_grad()
+    def test_sw2_distinct_snapshots(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        cfg = dict(CONFIG, hidden=256, vocab=512, heads=4, kv_heads=2, inter=512)
+        model = Qwen3("chord_phase_sw2", cfg).to(device)
+        model.init_weights(0)
+        seen = []
+        def observe(site, args):
+            h, _, _, _, history = args
+            i = len(seen)
+            # Each index here is an executed sublayer. A boundary read uses
+            # the current h only once, then keeps it for the following reads.
+            expected = list(range(0, i, 6))[-2:][::-1]
+            self.assertEqual([x.data_ptr() for x in history], [seen[j].data_ptr() for j in expected])
+            self.assertNotIn(h.data_ptr(), [x.data_ptr() for x in history])
+            seen.append(h)
+        for b in model.layers:
+            for site in b.sites:
+                site.register_forward_pre_hook(observe)
+        model.layers[-1].phase_read.register_forward_pre_hook(observe)
+        ids = torch.arange(31, device=device)
+        cu, length = base.doc_boundaries(ids[None])
+        rope = base.rope_tables(length, cfg["head_dim"], cfg["rope_theta"], device)
+        h = model.hidden(ids, *rope, cu, length)
+        self.assertEqual(len(seen), 49)
+        self.assertTrue(torch.isfinite(h).all())
