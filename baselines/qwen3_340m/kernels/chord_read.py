@@ -7,6 +7,8 @@ from triton.language.extra.cuda import libdevice
 
 GATE_EPS = 1e-6
 LEGACY_NORM_EPS = 1.1920928955078125e-7
+# Head width -> (token rows per program, warps) for the H100 grouped read.
+READ_TILES = {256: (4, 1), 1024: (2, 2)}
 
 
 @triton.jit
@@ -375,15 +377,21 @@ class GroupedRead(torch.autograd.Function):
                     raise ValueError("Expected contiguous Chord snapshots with the same layout as h")
         elif recent is not None or older is not None:
             raise ValueError("A window requires an attention query")
-        # Pack all groups for two tokens in a single CTA when attending across depth.
-        bt = 2 * groups if query is not None else 4
-        ctx.grid = (triton.cdiv(rows, 2), 1) if query is not None else (triton.cdiv(rows, bt), groups)
+        # SW2 reduces across the full width. Independent 256-channel heads
+        # fit in one warp, so their reductions need no cross-warp exchange.
+        if query is not None:
+            bt, ctx.warps = 2 * groups, 4
+            ctx.grid = (triton.cdiv(rows, 2), 1)
+        else:
+            bt, ctx.warps = READ_TILES.get(d, (4, 4)) if pre_gain is not None else (4, 4)
+            ctx.grid = (triton.cdiv(rows, bt), groups)
         ctx.constants = (groups, d, count, bt, triton.next_power_of_2(d), GATE_EPS,
                          eps if pre_gain is not None else LEGACY_NORM_EPS)
         q = torch.empty_like(h)
         c = weight.new_empty((*h.shape[:-1], 1 if count == 1 else 6))
         _group_read_forward[ctx.grid](
-            h, v, weight, scales, bias, pre_gain, query, recent, older, q, c, rows, *ctx.constants
+            h, v, weight, scales, bias, pre_gain, query, recent, older, q, c, rows, *ctx.constants,
+            num_warps=ctx.warps,
         )
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(h, v, weight, c, scales, pre_gain, query, recent, older)
@@ -404,7 +412,8 @@ class GroupedRead(torch.autograd.Function):
         _group_read_backward[ctx.grid](
             h, v, weight, scales, c, pre_gain, dpre, query, recent, older, dquery, drecent, dolder,
             gq.contiguous() if gq is not None else torch.zeros_like(h),
-            gc.contiguous() if gc is not None else None, dh, dv, dz, rows, *ctx.constants
+            gc.contiguous() if gc is not None else None, dh, dv, dz, rows, *ctx.constants,
+            num_warps=ctx.warps,
         )
         chunk, cols = 256, 64
         splits, tiles = triton.cdiv(rows, chunk), triton.cdiv(d, cols)

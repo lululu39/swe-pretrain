@@ -4,6 +4,8 @@ import triton
 import triton.language as tl
 
 FORCE_TAU = 0.05
+# Keep 256-channel projections within one warp. Wider heads need more registers.
+WRITE_WARPS = {256: 1, 1024: 2}
 
 
 @triton.jit
@@ -122,6 +124,7 @@ class SoftUpdateWrite(torch.autograd.Function):
         h, v, force = h.contiguous(), v.contiguous(), force.contiguous()
         width = h.size(-1)
         rows = h.numel() // width
+        ctx.warps = WRITE_WARPS.get(width, 4) if post_gain is not None else 4
         nh, nv = torch.empty_like(h), torch.empty_like(v)
         _soft_update_write[(rows,)](
             h,
@@ -143,6 +146,7 @@ class SoftUpdateWrite(torch.autograd.Function):
             triton.next_power_of_2(width),
             False,
             FORCE_TAU**2,
+            num_warps=ctx.warps,
         )
         ctx.save_for_backward(h, v, force, controls, post_gain)
         return nh, nv
@@ -176,5 +180,6 @@ class SoftUpdateWrite(torch.autograd.Function):
             triton.next_power_of_2(width),
             True,
             FORCE_TAU**2,
+            num_warps=ctx.warps,
         )
         return dh, dv, df, dc, dpost.sum(0) if dpost is not None else None
