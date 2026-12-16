@@ -32,6 +32,8 @@ def options():
     parser.add_argument("--data", required=True, type=Path, help="Root containing train, dev and tokenizer")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--resume", type=Path, help="Completed checkpoint directory")
+    parser.add_argument("--freeze-lr", action="store_true",
+                        help="On resume, hold all groups at the rates used for the last completed update")
     parser.add_argument("--lr-mult", type=float, default=1.0, help="Scale all three optimizer learning rates")
     parser.add_argument("--schedule-steps", type=int, default=STEPS,
                         help="Total updates in the LR schedule, including any resumed segment")
@@ -39,6 +41,8 @@ def options():
                         help="Absolute end step. Extending past 30%% requires a checkpoint at or beyond 30%%.")
     parser.add_argument("--smoke", action="store_true", help="Two full updates on public data, scoring eight dev sessions")
     args = parser.parse_args()
+    if args.freeze_lr and not args.resume:
+        parser.error("--freeze-lr requires --resume")
     if args.chord_w_zero_adam and args.method != "chord_multihead":
         parser.error("--chord-w-zero-adam requires --method chord_multihead")
     if not 1 <= args.stop_step <= args.schedule_steps <= STEPS:
@@ -149,7 +153,10 @@ def tiled_ce(h, head, targets, weights, chunk=2048):
     return loss * inv_n, dh, dw.to(h.dtype)
 
 
-def learning_rates(step, lr_mult, schedule_steps=STEPS):
+def learning_rates(step, lr_mult, schedule_steps=STEPS, *, freeze_lr_at_step=None):
+    if freeze_lr_at_step is not None:
+        # Checkpoints count completed updates. The scheduler is zero-based.
+        step = min(step, freeze_lr_at_step - 1)
     factor = lr_mult * recipe.lr_factor(step, schedule_steps)
     return .02 * factor, .008 * factor
 
@@ -233,11 +240,21 @@ def train(args, rank, device):
         identity["lm_head_seed"] = head_seed
     if model.chord and model.chord_norm_version != 1:
         identity["chord_norm_version"] = model.chord_norm_version
-    experiment = dict(identity=identity, tokenizer=args.data / "tokenizer/tokenizer.json")
     model.to(device)
     model.deterministic = args.smoke
     opt = initialize_training(model, chord_w_zero_adam=zero_adam)
     start = restore(args.resume, identity, model, opt, rank, device) if args.resume else 0
+    freeze_at = record.get("freeze_lr_at_step") if args.resume else None
+    if args.freeze_lr and freeze_at is None:
+        freeze_at = start
+    if freeze_at is not None:
+        if not 1 <= freeze_at <= start:
+            raise ValueError("LR freeze must refer to a completed update")
+        _, saved_adam_lr = learning_rates(freeze_at - 1, args.lr_mult, args.schedule_steps)
+        if opt.adam.param_groups[0]["lr"] != saved_adam_lr:
+            raise ValueError("LR freeze disagrees with the restored Adam rate")
+        identity["freeze_lr_at_step"] = freeze_at
+    experiment = dict(identity=identity, tokenizer=args.data / "tokenizer/tokenizer.json")
     stop = 2 if args.smoke else args.stop_step
     if start >= stop or (stop > MILESTONES[-1] and start < MILESTONES[-1]):
         raise ValueError("check --stop-step against the resumed checkpoint and the 30% limit")
@@ -271,7 +288,7 @@ def train(args, rank, device):
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         begin = time.monotonic()
-        rates = learning_rates(index, args.lr_mult, args.schedule_steps)
+        rates = learning_rates(index, args.lr_mult, args.schedule_steps, freeze_lr_at_step=freeze_at)
         loss, norms = update(model, opt, loader, rope, rates, device)
         torch.cuda.synchronize()
         elapsed = time.monotonic() - begin

@@ -57,6 +57,8 @@ bash baselines/qwen3_340m/run.sh --method "$method" --lr-mult 0.5 --schedule-ste
     --resume "$OUTPUT/$method/checkpoint_12331" --out "$OUTPUT/$method-resumed"
 ```
 
+For a constant-LR diagnostic, add `--freeze-lr` to the resume command above and choose a separate output directory. This holds every group at its last completed rate. With the 18,496-step schedule and multiplier 0.5, resuming at 12,331 uses 0.004167342525006759 for MuonH and AdamH and 0.0016669370100027034 for Adam. The checkpoint records `freeze_lr_at_step` so later resumes inherit the same rates. Other resumes continue the original schedule.
+
 Only the historical long schedule can continue beyond 30% with a higher `--stop-step`. The short schedule finishes at 30%. The scoring entry point also works with `python -m swe_pretrain.score --submission baselines/qwen3_340m --ckpt CHECKPOINT --sessions "$DATA/dev/sessions.jsonl.gz" --out score.json --gpus 8`.
 
 New Chord checkpoints record `chord_norm_version=2`. For scoring and resume, unversioned Chord checkpoints retain the original intermediate BF16 roundings, FP32 machine epsilon for the lookahead RMSNorm and no post-branch gain.

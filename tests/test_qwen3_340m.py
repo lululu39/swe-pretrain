@@ -42,6 +42,13 @@ class ResidualRecipe(unittest.TestCase):
             self.assertAlmostEqual(muonh, .01 * factor)
             self.assertAlmostEqual(adam, .004 * factor)
 
+    def test_freeze_uses_last_completed_update(self):
+        saved = (0.004167342525006759, 0.0016669370100027034)
+        self.assertEqual(learning_rates(12330, .5, 18496), saved)
+        self.assertNotEqual(learning_rates(12331, .5, 18496), saved)
+        for index in (12331, 15000, 18495):
+            self.assertEqual(learning_rates(index, .5, 18496, freeze_lr_at_step=12331), saved)
+
     def test_zero_adam_moves_only_four_head_projections(self):
         small = dict(CONFIG, hidden=64, layers=3, vocab=128, inter=128, heads=4, kv_heads=2, head_dim=16)
         control = Qwen3("chord_multihead", small)
