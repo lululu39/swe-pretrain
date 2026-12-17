@@ -6,7 +6,7 @@ The position-window [SW2 run](https://wandb.ai/yibozhong657-none/swe-pretrain/ru
 
 ## Scope
 
-Only bounded tests ran for `chord_multihead_sw_force`. They used the same 21-source training mix, tokenizer, eight H100 80 GB GPUs, 24 layers, BF16 states, 32 sequences of 32,768 tokens per update and no CPU offload. The model, Chord projection, output head and data seeds are 0, 1, 2 and 42. The environment matches the control, including PyTorch 2.9.1+cu128 and Triton 3.5.1. All 18,496 learning rates were checked against the original schedule with multiplier 0.5. Peak rates are 0.01 for MuonH and AdamH and 0.004 for Adam.
+The bounded tests for `chord_multihead_sw_force` used the same 21-source training mix, tokenizer, eight H100 80 GB GPUs, 24 layers, BF16 states, 32 sequences of 32,768 tokens per update and no CPU offload. The model, Chord projection, output head and data seeds are 0, 1, 2 and 42. The environment matches the control, including PyTorch 2.9.1+cu128 and Triton 3.5.1. All 18,496 learning rates were checked against the original schedule with multiplier 0.5. Peak rates are 0.01 for MuonH and AdamH and 0.004 for Adam.
 
 The model has 602,845,872 total parameters and 340,177,584 outside the embedding and LM head. Its 192 Chord matrices remain in MuonH. The only added parameters are 42 zero-initialized full-width queries in Adam. There is no final depth query. The first block has no completed history, and the final block consumes two previous snapshots without accumulating an unused sum.
 
@@ -29,3 +29,7 @@ Both methods ran seven updates from scratch on the same training windows with or
 | `chord_multihead_sw_force` | 414,498 | 46.487 | 9.99157 | 7.39106 |
 
 The throughput change relative to MH-Chord was -2.55%. The peak memory change was +0.876 GiB per rank.
+
+## Training launch
+
+[SW Force run 97c3d698](https://wandb.ai/yibozhong657-none/swe-pretrain/runs/97c3d698) started from scratch at 21:01 Beijing time on 2026-12-17 using [7850a64](https://github.com/lululu39/swe-pretrain/commit/7850a64a3a7cf320c0723d384cebe07a431b9e61). It follows the four-head control's full 18,496-update decay schedule on 19,394,461,696 input tokens. Resumable checkpoints and all 495 Dev sessions are scheduled for steps 6,166, 12,331 and 18,496. All eight ranks confirmed the reference data permutation, 192 MuonH projections and 42 Adam queries updated on step one. The first three training losses were 12.23589, 9.99169 and 9.17751. This is the only job in this queue.
