@@ -15,7 +15,7 @@ from baselines.qwen3_340m.kernels.chord_read import GroupedRead
 from baselines.qwen3_340m.kernels.chord_write import SoftUpdateWrite
 
 CONFIG = dict(base.CONFIG, hidden=1024, inter=3584, layers=24, heads=16, kv_heads=8)
-PHASE_METHODS = ("chord_phase", "chord_phase_sw2")
+PHASE_METHODS = ("chord_phase", "chord_phase_sw2", "chord_phase_hv")
 METHODS = ("vanilla", "attnres", "mhc", "chord", "chord_multihead", *PHASE_METHODS)
 BLOCK_LAYERS = 3
 BETA = (.2, .4, .6, .8)
@@ -54,13 +54,19 @@ class HyperConnection(nn.Module):
 
 class ChordSite(nn.Module):
     """One matrix per local head so MuonH normalizes each projection independently."""
-    def __init__(self, width, heads, terminal=False, *, readout=False, window=False):
+    def __init__(self, width, heads, terminal=False, *, readout=False, window=False, velocity_gate=False):
         super().__init__()
+        if velocity_gate and (not readout or window):
+            raise ValueError("The velocity gate is exclusive to the local Phase readout")
         self.count = 1 if readout else (3 if terminal else 6)
         self.query = nn.Parameter(torch.zeros(width)) if window else None
         self.weights = nn.ParameterList(
             nn.Parameter(torch.empty(self.count, width // heads)) for _ in range(heads)
         )
+        self.velocity_weights = nn.ParameterList(
+            nn.Parameter(torch.empty(1, width // heads)) for _ in range(heads)
+        ) if velocity_gate else None
+        self.velocity_scales = nn.Parameter(torch.empty(heads)) if velocity_gate else None
         self.bias = nn.Parameter(torch.empty(heads * self.count))
         self.scales = nn.Parameter(torch.empty(heads * (1 if readout else 2 if terminal else 3)))
 
@@ -72,6 +78,10 @@ class ChordSite(nn.Module):
                 nn.init.normal_(weight[rows], std=INIT_STD, generator=generator)
         if self.query is not None:
             self.query.zero_()
+        if self.velocity_weights is not None:
+            for weight in self.velocity_weights:
+                nn.init.normal_(weight, std=INIT_STD, generator=generator)
+            self.velocity_scales.fill_(.01)
         self.scales.fill_(.01)
         b = self.bias.view(-1, self.count)
         b.zero_()
@@ -83,9 +93,13 @@ class ChordSite(nn.Module):
 
     def forward(self, h, v, pre_gain, eps, history=()):
         heads = len(self.weights)
-        return GroupedRead.apply(h, v, torch.stack(list(self.weights)),
-                                 self.bias.view(heads, -1), self.scales.view(heads, -1),
-                                 pre_gain, eps, self.query, *history)
+        args = (h, v, torch.stack(list(self.weights)), self.bias.view(heads, -1),
+                self.scales.view(heads, -1), pre_gain, eps)
+        if self.velocity_weights is not None:
+            # Scale each projection once, outside the token loop.
+            wv = torch.cat(list(self.velocity_weights)) * self.velocity_scales[:, None]
+            return GroupedRead.apply(*args, None, None, None, wv)
+        return GroupedRead.apply(*args, self.query, *history)
 
 
 def qkv(block, x, cos, sin, chord):
@@ -143,7 +157,9 @@ class Qwen3(base.Qwen3):
         if method == "attnres":
             self.final_query = nn.Parameter(torch.zeros(width))
         if self.phase:
-            self.layers[-1].phase_read = ChordSite(width, self.groups, readout=True, window=self.sw2)
+            self.layers[-1].phase_read = ChordSite(
+                width, self.groups, readout=True, window=self.sw2, velocity_gate=method == "chord_phase_hv"
+            )
         self.qkv, self.attention_out, self.mlp = qkv, attention_out, mlp
 
     def lm_head_seed(self, seed):

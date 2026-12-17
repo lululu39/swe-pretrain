@@ -79,8 +79,8 @@ class ResidualRecipe(unittest.TestCase):
 
     def test_phase_additions_preserve_the_four_head_baseline(self):
         cfg = dict(CONFIG, hidden=64, layers=4, vocab=128, inter=128, heads=4, kv_heads=2, head_dim=16)
-        old, phase, sw = [Qwen3(name, cfg) for name in ("chord_multihead", *PHASE_METHODS)]
-        for model in (old, phase, sw):
+        old, phase, sw, hv = [Qwen3(name, cfg) for name in ("chord_multihead", *PHASE_METHODS)]
+        for model in (old, phase, sw, hv):
             model.init_weights(0)
             self.assertEqual(model.lm_head_seed(0), 2)
         for name, p in old.named_parameters():
@@ -93,11 +93,17 @@ class ResidualRecipe(unittest.TestCase):
             self.assertTrue(torch.equal(p, new), name)
         for name, p in phase.named_parameters():
             self.assertTrue(torch.equal(p, sw.get_parameter(name)), name)
+            self.assertTrue(torch.equal(p, hv.get_parameter(name)), name)
+        read = hv.layers[-1].phase_read
+        self.assertEqual(read.count, 1)
+        self.assertTrue(torch.all(read.velocity_scales == .01))
+        self.assertEqual([tuple(w.shape) for w in read.velocity_weights], [(1, 16)] * 4)
+        self.assertTrue(all(site.velocity_weights is None for layer in hv.layers for site in layer.sites))
         self.assertEqual(sw.layers[-1].phase_read.count, 1)
         self.assertIsNone(sw.layers[0].sites[0].query)
         self.assertEqual(sum(n.endswith(".query") for n, _ in sw.named_parameters()), 2 * cfg["layers"])
         with torch.device("meta"):
-            for method, count in zip(PHASE_METHODS, (602_806_984, 602_856_136), strict=True):
+            for method, count in zip(PHASE_METHODS, (602_806_984, 602_856_136, 602_808_012), strict=True):
                 self.assertEqual(sum(p.numel() for p in Qwen3(method).parameters()), count)
 
     def test_optimizer_ownership_and_initialization(self):
@@ -233,11 +239,15 @@ class ResidualKernels(unittest.TestCase):
 
         device = torch.device("cuda", torch.cuda.current_device())
         gen = torch.Generator(device=device).manual_seed(158)
-        for readout, n in ((True, 0), (True, 1), (True, 2), (False, 1), (False, 2)):
-            site = ChordSite(1024, 4, readout=readout, window=n > 0).to(device)
+        cases = [(True, 0, False), (True, 0, True), (True, 1, False), (True, 2, False),
+                 (False, 1, False), (False, 2, False)]
+        for readout, n, hv in cases:
+            site = ChordSite(1024, 4, readout=readout, window=n > 0, velocity_gate=hv).to(device)
             with torch.no_grad():
                 site.reset(gen)
                 site.scales.fill_(.4)
+                if hv:
+                    site.velocity_scales.copy_(site.scales.new_tensor([.4, -.2, .7, .15]))
                 site.bias.view(4, -1)[:, 0].fill_(.3)
                 if n:
                     site.query.normal_(std=.035, generator=gen)
@@ -251,6 +261,9 @@ class ResidualKernels(unittest.TestCase):
             groups = [0, 1, 1, 2, 2, 2][:site.count]
             z = torch.einsum("nhd,hkd->nhk", gates, torch.stack(list(site.weights)))
             z = site.bias.view(4, -1) + z * site.scales.view(4, -1)[:, groups]
+            if hv:
+                zv = torch.einsum("nhd,hkd->nhk", v.float(), torch.stack(list(site.velocity_weights)))
+                z = z + zv * site.velocity_scales[:, None]
             expected_ctrl = z if readout else torch.cat(
                 (z[..., :1], F.softplus(z[..., 1:3]), z[..., 3:4].sigmoid(), z[..., 4:]), -1)
             if n:

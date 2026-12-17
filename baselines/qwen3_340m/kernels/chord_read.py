@@ -135,7 +135,7 @@ def _source_grad(dout, mix, query, x, prob, inv, score, WIDTH: tl.constexpr):
 
 @triton.jit
 def _group_read_forward(
-    H, V, W, SCALES, BIAS, PRE, QUERY, RECENT, OLDER, Q, C, ROWS,
+    H, V, W, SCALES, BIAS, PRE, QUERY, RECENT, OLDER, WV, Q, C, ROWS,
     G: tl.constexpr, D: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr,
     EPS: tl.constexpr, NORM_EPS: tl.constexpr,
 ):
@@ -145,7 +145,7 @@ def _group_read_forward(
     h = tl.load(H + ix, mask, 0.).to(tl.float32)
     v = tl.load(V + ix, mask, 0.).to(tl.float32)
     gate_inv = tl.rsqrt(tl.sum(h * h, 1) / D + EPS)
-    # Controls always see the current h. Only the branch read mixes history.
+    # Branch controls see only h. The optional final gate also sees raw v.
     NS: tl.constexpr = 1 if K == 1 else (2 if K == 3 else 3)
     NC: tl.constexpr = 1 if K == 1 else 6
     for k in tl.static_range(K):
@@ -154,6 +154,9 @@ def _group_read_forward(
         b = tl.load(BIAS + group * K + k)
         t = b + (gain * gate_inv) * tl.sum(h * wh, 1)
         if k == 0:
+            if WV is not None:
+                wv = tl.load(WV + channel, lane[None, :] < D, 0.)
+                t += tl.sum(v * wv, 1)
             mu = t
         elif k == 1 or k == 2:
             t = _positive(t)
@@ -183,7 +186,7 @@ def _group_read_forward(
 @triton.jit
 def _group_read_backward(
     H, V, W, SCALES, C, PRE, DPRE, QUERY, RECENT, OLDER, DQUERY, DRECENT, DOLDER,
-    DQ, DC, DH, DV, DZ, ROWS,
+    WV, DWV, DQ, DC, DH, DV, DZ, ROWS,
     G: tl.constexpr, D: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr,
     EPS: tl.constexpr, NORM_EPS: tl.constexpr,
 ):
@@ -249,6 +252,11 @@ def _group_read_backward(
         g = tl.load(DC + offc + k, valid, 0.) if DC is not None else tl.full((BT,), 0., tl.float32)
         if k == 0:
             g += query_mu_grad
+            if WV is not None:
+                # v occurs both in the offset and in the coefficient of that offset.
+                dv += g[:, None] * tl.load(WV + channel, lane[None, :] < D, 0.)
+                tile = (tl.program_id(0) * G + tl.program_id(1)) * D
+                tl.store(DWV + tile + lane, tl.sum(g[:, None] * v, 0), lane < D)
         elif k == 1 or k == 2:
             alpha = tl.load(C + offc + k, valid, 0.)
             g *= -libdevice.expm1(-alpha)
@@ -364,10 +372,15 @@ def _reduce_scale(
 
 class GroupedRead(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, h, v, weight, bias, scales, pre_gain, eps, query=None, recent=None, older=None):
+    def forward(ctx, h, v, weight, bias, scales, pre_gain, eps, query=None, recent=None, older=None,
+                velocity_weight=None):
         h, v = h.contiguous(), v.contiguous()
         groups, count, d = weight.shape
         rows = h.numel() // (groups * d)
+        if velocity_weight is not None and (count != 1 or query is not None
+                                            or velocity_weight.shape != (groups, d)
+                                            or not velocity_weight.is_contiguous()):
+            raise ValueError("Expected a local readout with one velocity projection per head")
         if query is not None:
             if (recent is None or query.shape != (groups * d,) or pre_gain is None
                     or triton.next_power_of_2(groups * d) != groups * d):
@@ -390,28 +403,30 @@ class GroupedRead(torch.autograd.Function):
         q = torch.empty_like(h)
         c = weight.new_empty((*h.shape[:-1], 1 if count == 1 else 6))
         _group_read_forward[ctx.grid](
-            h, v, weight, scales, bias, pre_gain, query, recent, older, q, c, rows, *ctx.constants,
+            h, v, weight, scales, bias, pre_gain, query, recent, older, velocity_weight, q, c, rows,
+            *ctx.constants,
             num_warps=ctx.warps,
         )
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(h, v, weight, c, scales, pre_gain, query, recent, older)
+        ctx.save_for_backward(h, v, weight, c, scales, pre_gain, query, recent, older, velocity_weight)
         return q, c
 
     @staticmethod
     def backward(ctx, gq, gc):
-        h, v, weight, c, scales, pre_gain, query, recent, older = ctx.saved_tensors
+        h, v, weight, c, scales, pre_gain, query, recent, older, velocity_weight = ctx.saved_tensors
         groups, count, d = weight.shape
         rows = h.numel() // (groups * d)
         dh, dv = torch.empty_like(h), torch.empty_like(v)
         dz = weight.new_empty((rows, groups, count + 1))
         shape = (ctx.grid[0], groups * d)
         dpre = pre_gain.new_empty(shape) if pre_gain is not None else None
+        dwv = velocity_weight.new_empty(shape) if velocity_weight is not None else None
         dquery = query.new_empty(shape) if query is not None else None
         drecent = torch.empty_like(recent) if recent is not None else None
         dolder = torch.empty_like(older) if older is not None else None
         _group_read_backward[ctx.grid](
             h, v, weight, scales, c, pre_gain, dpre, query, recent, older, dquery, drecent, dolder,
-            gq.contiguous() if gq is not None else torch.zeros_like(h),
+            velocity_weight, dwv, gq.contiguous() if gq is not None else torch.zeros_like(h),
             gc.contiguous() if gc is not None else None, dh, dv, dz, rows, *ctx.constants,
             num_warps=ctx.warps,
         )
@@ -448,4 +463,6 @@ class GroupedRead(torch.autograd.Function):
         )
         gain_grad = dpre.sum(0) if dpre is not None else None
         query_grad = dquery.sum(0) if dquery is not None else None
-        return (dh, dv, dw, db, ds, gain_grad, None, query_grad, drecent, dolder)[:len(ctx.needs_input_grad)]
+        velocity_grad = dwv.sum(0).view(groups, d) if dwv is not None else None
+        grads = (dh, dv, dw, db, ds, gain_grad, None, query_grad, drecent, dolder, velocity_grad)
+        return grads[:len(ctx.needs_input_grad)]

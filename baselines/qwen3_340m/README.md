@@ -36,6 +36,7 @@ bash baselines/qwen3_340m/run.sh --method "$method" --lr-mult 0.5 --schedule-ste
 | `chord` | 602,801,580 | Unit-RMS position, tangent velocity from rest and six position-conditioned controls |
 | `chord_multihead` | 602,802,864 | Four local 256-channel heads with initial retention biases for 0.2, 0.4, 0.6 and 0.8 |
 | `chord_phase` | 602,806,984 | Four-head Chord plus a final velocity lookahead |
+| `chord_phase_hv` | 602,808,012 | Phase Read with a single final coefficient conditioned on both position and velocity |
 | `chord_phase_sw2` | 602,856,136 | Phase Read plus attention over the current position and two recent block boundaries |
 
 All models have 24 layers, width 1024, intermediate width 3584, 16 query and eight KV heads of width 64, 500,000 RoPE base, QK RMSNorm and untied 128,256-row input and output weights. Vanilla, Block AttnRes and mHC use the original learned pre- and post-branch RMSNorms.
@@ -49,6 +50,16 @@ Each head has its own spherical state. Position steps start at 0.05, the two vel
 Use `chord_multihead` → `chord_phase` → `chord_phase_sw2` for the incremental comparison. These methods have identical shared initial weights, including the first three rows of each terminal FFN projection. They use the same four-head recipe, LM head seed and optimizer groups.
 
 **Phase Read.** The terminal FFN now updates velocity with all six controls. Immediately before the LM head, a new per-head projection computes just one scalar μ from the final h, using the same parameterization as each branch. The read kernel applies the lookahead and the existing final RMSNorm gain once per local group. It returns BF16 directly to the head. No extra residual stream is carried across layers.
+
+**Phase Read with a velocity-conditioned gate.** Compare `chord_phase_hv` directly with `chord_phase`. Only the final coefficient changes. Each local head uses its existing position projection and a new projection of the unnormalized velocity.
+
+```text
+μ = b + s_h dot(W_h, RMSNorm(h, eps=1e-6)) + s_v dot(W_v, v)
+offset = μ v
+read = gain × RMSNorm((h + offset) / sqrt(1 + mean(offset²)))
+```
+
+The four additional 1 × 256 matrices use MuonH and the original normal initialization with standard deviation 0.006. Their four scales start at 0.01 and use Adam. These 1,028 new parameters are initialized after all shared weights. The Triton read reuses the velocity already in registers. Its backward includes the direct offset gradient and the gradient through μ. All 48 branch sites still use position alone to compute their six controls. The original Phase and SW2 checkpoints keep their own method names and layouts.
 
 **SW2.** Each sublayer and the final readout mix the current h with up to two earlier positions. Only h enters the attention keys and values. For the full-width query q and available positions x, the kernel computes the following in FP32.
 
