@@ -35,7 +35,7 @@ bash baselines/qwen3_340m/run.sh --method "$method" --lr-mult 0.5 --schedule-ste
 | `mhc` | 607,229,200 | Four streams, 20 iterations of column-first log-Sinkhorn, sum readout |
 | `chord` | 602,801,580 | Unit-RMS position, tangent velocity from rest and six position-conditioned controls |
 | `chord_multihead` | 602,802,864 | Four local 256-channel heads with initial retention biases for 0.2, 0.4, 0.6 and 0.8 |
-| `chord_multihead_sw2` | 602,852,016 | Four-head Chord with depth attention over the current position and up to two block snapshots |
+| `chord_multihead_sw_force` | 602,845,872 | Four-head Chord with attention over the current Soft Force and the two most recent completed blocks |
 
 All models have 24 layers, width 1024, intermediate width 3584, 16 query and eight KV heads of width 64, 500,000 RoPE base, QK RMSNorm and untied 128,256-row input and output weights. Vanilla, Block AttnRes and mHC use the original learned pre- and post-branch RMSNorms.
 
@@ -43,20 +43,24 @@ All current Chord variants use the baseline's learned pre- and post-branch chann
 
 Each head has its own spherical state. Position steps start at 0.05, the two velocity-write gains at 0.5, and single-head retention at 0.5. All Chord methods use only the first three controls in the terminal FFN.
 
-## Four-head Chord with SW2
+## Four-head Chord with a Soft Force window
 
-Use `chord_multihead` as the control for `chord_multihead_sw2`. The shared parameters initialize identically, including the terminal FFN. SW2 changes the position read by each attention and FFN branch. Its depth attention uses one full-width query q per site and one to three positions x.
+Compare `chord_multihead_sw_force` with `chord_multihead`. The lookahead, local six-control projections, terminal three-control FFN and position-only LM readout are unchanged. Only the input to the parallel/perpendicular split changes. For a branch output z, the [fused write](kernels/chord_write.py) computes
 
 ```text
-scoreᵢ = dot(q, RMSNorm(xᵢ))
-r      = sumᵢ softmax(score)ᵢ xᵢ
-offset = μ(h) v
-read   = gain × RMSNorm((r + offset) / sqrt(1 + mean(offset²)))
+F = post_gain × z / sqrt(mean_head(z²) + 0.05²)
+values = [F, most_recent_block, second_most_recent_block]  # omit absent entries
+scores[i] = dot(query, RMSNorm(values[i]))
+F_mix = sum_i softmax(scores)[i] × values[i]
+h, v = ChordUpdate(h, v, F_mix, controls)
+S = S + F
 ```
 
-The last two lines run per local head. The controls still depend only on the current h. Writes update h and v on the original trajectory. The first attention reads only h₀ and needs no query. The other 47 branch queries and the final output query are zero-initialized 1,024-element vectors in the same Adam group as AttnRes.
+Each attention or FFN sublayer contributes its own unmixed F to S. The running sum never participates in the current mix. At the end of every three Transformer layers, cache the full-width RMSNorm of S with no learned gain (ε = 1e-5), evict the oldest of two snapshots and reset S. The final block skips accumulation because there are no further readers.
 
-At each three-layer boundary, the first attention reads the current position before storing it for subsequent branches. The two most recent snapshots are references to out-of-place states with gradients preserved. The fused read recomputes attention during backward without packing history. The final FFN reads the current position and the snapshots at layers 21 and 18. After the final write, the output query mixes h₂₄, h₂₁ and h₁₈ with the same depth attention rule. This position-only read applies the original full-width output RMSNorm with its learned gain in FP32, then casts once to BF16. The final velocity does not enter the readout.
+The first six sublayers use F directly. The next six attend to F and one complete block. The remaining 36 use all three values. Each site with history has an independent 1,024-channel query initialized to zero in the AttnRes Adam group. Normalized keys use the AttnRes epsilon and unscaled dot product. All four heads share the attention probabilities. The terminal output is the original full-width RMSNorm of h.
+
+The five live vectors per token are h, v, S and two snapshots. These states use BF16. The Soft Force, full-width attention, state update and each addition into S compute in FP32 before writing BF16 states. The write kernel reads the snapshots in place, recomputes the mix in backward and sends the gradient of S directly to both the previous sum and F. It saves no per-sublayer partial sums for backward. See the [eight-GPU verification](../../docs/runs/2026-12-17-swe-sw-force.md).
 
 ## Training and checkpoints
 
@@ -81,7 +85,7 @@ New Chord checkpoints record `chord_norm_version=2`. For scoring and resume, unv
 
 ## Bounded verification
 
-The retired Phase Read experiments are archived at [ff4f0da](https://github.com/lululu39/swe-pretrain/tree/ff4f0dae00a497f0d985bdbc348f6628f0a44c2f). Use the recorded revision for each historical experiment.
+The retired position-window SW2 implementation is archived at [40d68dc](https://github.com/lululu39/swe-pretrain/tree/40d68dc91f42c4bb7b5314a78289854e0ce1c3a3). The retired Phase Read experiments are archived at [ff4f0da](https://github.com/lululu39/swe-pretrain/tree/ff4f0dae00a497f0d985bdbc348f6628f0a44c2f). Use the recorded revision for each historical experiment.
 
 For Chord version 2, eight H100s passed the PyTorch reference checks for fused outputs and gradients and a 24-layer FSDP forward and backward at 256 tokens per rank. All 48 pre-branch and 48 post-branch gains received finite, nonzero gradients for each method. A separate two-layer synthetic test used compiled branches, 256-token sequences and the training optimizer. Reloading the first checkpoint reproduced the second loss and parameters exactly. On the original single-head checkpoint at step 18,496, the legacy path reproduced the original hidden states exactly on the sampled inputs.
 

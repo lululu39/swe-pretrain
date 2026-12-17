@@ -77,20 +77,20 @@ class ResidualRecipe(unittest.TestCase):
         for field in ("betas", "eps", "weight_decay", "fused"):
             self.assertEqual(opt.adam.param_groups[0][field], attn.adam.param_groups[0][field])
 
-    def test_sw2_adds_only_zero_initialized_queries(self):
+    def test_force_window_adds_only_zero_initialized_queries(self):
         cfg = dict(CONFIG, hidden=64, layers=4, vocab=128, inter=128, heads=4, kv_heads=2, head_dim=16)
         old = Qwen3("chord_multihead", cfg)
-        sw = Qwen3("chord_multihead_sw2", cfg)
+        sw = Qwen3("chord_multihead_sw_force", cfg)
         old.init_weights(0)
         sw.init_weights(0)
         for name, p in old.named_parameters():
             self.assertTrue(torch.equal(p, sw.get_parameter(name)), name)
         added = set(sw.state_dict()) - set(old.state_dict())
-        self.assertEqual(added - {"final_query"}, {f"layers.{i // 2}.sites.{i % 2}.query" for i in range(1, 2 * cfg["layers"])})
+        self.assertEqual(added, {f"layers.{i // 2}.sites.{i % 2}.query" for i in range(6, 2 * cfg["layers"])})
         self.assertTrue(all(sw.get_parameter(n).count_nonzero() == 0 for n in added))
         with torch.device("meta"):
-            full = Qwen3("chord_multihead_sw2")
-            self.assertEqual(sum(p.numel() for p in full.parameters()), 602_802_864 + 48 * 1024)
+            full = Qwen3("chord_multihead_sw_force")
+            self.assertEqual(sum(p.numel() for p in full.parameters()), 602_802_864 + 42 * 1024)
 
     def test_optimizer_ownership_and_initialization(self):
         small = dict(CONFIG, hidden=64, layers=3, vocab=128, inter=128, heads=4, kv_heads=2, head_dim=16)
@@ -219,104 +219,102 @@ class ResidualKernels(unittest.TestCase):
                 self.assertTrue(torch.isfinite(a).all())
                 self.assertLess((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-6), .025)
 
-    def test_sw2_against_autograd(self):
+    def test_force_window_write_against_autograd(self):
         from torch.nn import functional as F
-        from baselines.qwen3_340m.model import ChordSite
+        from baselines.qwen3_340m.model import SoftUpdateWrite
 
         device = torch.device("cuda", torch.cuda.current_device())
-        gen = torch.Generator(device=device).manual_seed(158)
-        for terminal, n in ((False, 1), (False, 2), (True, 1), (True, 2)):
-            site = ChordSite(1024, 4, terminal=terminal, window=True).to(device)
-            with torch.no_grad():
-                site.reset(gen)
-                site.scales.fill_(.4)
-                site.bias.view(4, -1)[:, 0].fill_(.3)
-                site.query.normal_(std=.035, generator=gen)
-            # Odd token count and unequal source norms exercise masking and the key VJP.
-            h, v, *snapshots = [torch.randn((257, 4, 256), device=device, dtype=torch.bfloat16,
-                                            generator=gen).mul_(i + 1).requires_grad_() for i in range(2 + n)]
-            gain = torch.rand(1024, device=device, generator=gen).add_(.5).requires_grad_()
-            result, ctrl = site(h, v, gain, CONFIG["eps"], snapshots)
-            x = h.float()
-            gates = F.rms_norm(x, (256,), eps=1e-6)
-            groups = [0, 1, 1, 2, 2, 2][:site.count]
-            z = torch.einsum("nhd,hkd->nhk", gates, torch.stack(list(site.weights)))
-            z = site.bias.view(4, -1) + z * site.scales.view(4, -1)[:, groups]
-            tail = torch.full_like(z, .5) if terminal else torch.cat((z[..., 3:4].sigmoid(), z[..., 4:]), -1)
-            expected_ctrl = torch.cat((z[..., :1], F.softplus(z[..., 1:3]), tail), -1)
-            src = torch.stack([h, *snapshots], 1).flatten(-2).float()
-            score = (F.rms_norm(src, (1024,), eps=torch.finfo(torch.float32).eps) * site.query).sum(-1)
-            x = (score.softmax(1)[..., None] * src).sum(1).view_as(x)
-            offset = z[..., :1] * v.float()
-            preview = (x + offset) * (1 + offset.square().mean(-1, keepdim=True)).rsqrt()
-            ref = (F.rms_norm(preview, (256,), eps=CONFIG["eps"]) * gain.view(4, -1)).bfloat16()
-            torch.testing.assert_close(ctrl, expected_ctrl, rtol=2e-5, atol=1e-6)
-            self.assertLess((result != ref).float().mean(), .001)
-            inputs = (h, v, *snapshots, gain, *site.parameters())
-            outputs = (result, ctrl)
-            targets = (ref, expected_ctrl)
-            seeds = [torch.randn_like(t) for t in outputs]
-            actual = torch.autograd.grad(outputs, inputs, seeds)
-            expected = torch.autograd.grad(targets, inputs, seeds)
-            for a, b in zip(actual, expected, strict=True):
+        gen = torch.Generator(device=device).manual_seed(807)
+        shape = (257, 4, 256)
+
+        def draw(*dims):
+            return torch.randn(*dims, device=device, generator=gen)
+
+        def project(x, v):
+            return (x * v).mean(-1, keepdim=True) / v.square().mean(-1, keepdim=True).clamp_min(1e-12) * v
+
+        # No completed blocks, one block, two blocks, and the last block with no further accumulation.
+        for n, collect, first in ((0, True, True), (0, True, False), (1, True, False),
+                                  (2, True, True), (2, True, False), (2, False, True)):
+            h, v, raw = [draw(*shape).bfloat16() for _ in range(3)]
+            v[0].zero_()
+            raw[1].zero_()
+            controls = draw(257, 4, 6) * .1 + h.new_tensor([0, .15, .1, .6, .4, .5]).float()
+            gain = draw(1024) * .2 + 1
+            partial = None if first else draw(*shape).bfloat16()
+            query = draw(1024) * .03 if n else None
+            history = [(draw(*shape) * (i + 1)).bfloat16() for i in range(n)]
+            args = (h, v, raw, controls, gain, collect, partial, query, *history)
+            inputs = [x.requires_grad_() for x in args if torch.is_tensor(x)]
+            actual = SoftUpdateWrite.apply(*args)
+
+            x, u, f = h.float(), v.float(), raw.float()
+            force = f * (f.square().mean(-1, keepdim=True) + .05**2).rsqrt() * gain.view(4, -1)
+            delta = force
+            if n:
+                sources = torch.stack([force, *[m.float() for m in history]], 1).flatten(-2)
+                keys = F.rms_norm(sources, (1024,), eps=torch.finfo(torch.float32).eps)
+                scores = (keys * query).sum(-1)
+                delta = (scores.softmax(1)[..., None] * sources).sum(1).view_as(x)
+            _, at, ap, beta, gp, gt = controls.split(1, -1)
+            new = x + at * delta + (ap - at) * project(delta, u)
+            new = new / new.square().mean(-1, keepdim=True).sqrt()
+
+            def tangent(y):
+                return y - (y * new).mean(-1, keepdim=True) * new
+
+            vel, step = tangent(u), tangent(new - x)
+            nv = beta * vel + gt * step + (gp - gt) * project(step, vel)
+            expected = (new.bfloat16(), nv.bfloat16())
+            if collect:
+                total = force if first else partial.float() + force
+                expected += (total.bfloat16(),)
+            grads = [draw(*z.shape).to(z.dtype) for z in actual]
+            got = torch.autograd.grad(actual, inputs, grads)
+            ref = torch.autograd.grad(expected, inputs, grads)
+            for a, b in zip((*actual, *got), (*expected, *ref), strict=True):
                 err = (a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-6)
-                self.assertLess(err, .01, (terminal, n, a.shape, err))
+                self.assertLess(err, .01, (n, collect, first, a.shape, err))
 
-    def test_sw2_position_readout(self):
-        from torch.nn import functional as F
-        from baselines.qwen3_340m.kernels.chord_read import WindowReadout
-
-        device = torch.device("cuda", torch.cuda.current_device())
-        gen = torch.Generator(device=device).manual_seed(71)
-        for n in (1, 2):
-            states = [torch.randn(257, 4, 256, device=device, dtype=torch.bfloat16, generator=gen)
-                      .mul_(1 + i).requires_grad_() for i in range(n + 1)]
-            query = torch.randn(1024, device=device, generator=gen).mul_(.03).requires_grad_()
-            gain = torch.rand(1024, device=device, generator=gen).add_(.5).requires_grad_()
-            out = WindowReadout.apply(states[0], query, gain, CONFIG["eps"], *states[1:])
-            src = torch.stack(states, 1).flatten(-2).float()
-            scores = (F.rms_norm(src, (1024,), eps=torch.finfo(torch.float32).eps) * query).sum(-1)
-            mix = (scores.softmax(1)[..., None] * src).sum(1)
-            ref = F.rms_norm(mix, (1024,), gain, CONFIG["eps"]).bfloat16()
-            grad = torch.randn_like(out)
-            args = (*states, query, gain)
-            actual = torch.autograd.grad(out, args, grad)
-            expected = torch.autograd.grad(ref, args, grad)
-            for a, b in zip((out, *actual), (ref, *expected), strict=True):
-                self.assertLess((a.float() - b.float()).norm() / b.float().norm(), .001)
-
-    @torch.no_grad()
-    def test_sw2_distinct_snapshots(self):
+    def test_force_window_boundaries(self):
         from unittest.mock import patch
-        from baselines.qwen3_340m.kernels.chord_read import WindowReadout
+        from baselines.qwen3_340m.model import SoftUpdateWrite
 
         device = torch.device("cuda", torch.cuda.current_device())
         cfg = dict(CONFIG, hidden=256, vocab=512, heads=4, kv_heads=2, inter=512)
-        model = Qwen3("chord_multihead_sw2", cfg).to(device)
+        model = Qwen3("chord_multihead_sw_force", cfg).to(device)
         model.init_weights(0)
-        seen = []
-        def observe(site, args):
-            h, _, _, _, history = args
-            i = len(seen)
-            # Each index here is an executed sublayer. A boundary read uses
-            # the current h only once, then keeps it for the following reads.
-            expected = list(range(0, i, 6))[-2:][::-1]
-            self.assertEqual([x.data_ptr() for x in history], [seen[j].data_ptr() for j in expected])
-            self.assertNotIn(h.data_ptr(), [x.data_ptr() for x in history])
-            seen.append(h)
-        for b in model.layers:
-            for site in b.sites:
-                site.register_forward_pre_hook(observe)
+        write = SoftUpdateWrite.apply
+        completed, states = [], []
+
+        def observe(h, v, force, controls, post, collect, partial, query, *history):
+            k = len(states)
+            self.assertEqual(collect, k < 42)
+            self.assertEqual(partial is None, k % 6 == 0 or not collect)
+            if partial is not None:
+                self.assertIs(partial, states[-1][2])
+            self.assertIs(query, model.layers[k // 2].sites[k % 2].query)
+            self.assertEqual(len(history), min(k // 6, 2))
+            for snapshot, expected in zip(history, completed[-2:][::-1], strict=True):
+                torch.testing.assert_close(snapshot, expected, rtol=0, atol=0)
+                self.assertTrue(snapshot.requires_grad)
+            result = write(h, v, force, controls, post, collect, partial, query, *history)
+            states.append(result)
+            if collect and k % 6 == 5:
+                raw = result[2].flatten(-2)
+                completed.append(base.rms_norm(raw, None, cfg["eps"]).view_as(h))
+            return result
+
         ids = torch.arange(31, device=device)
         cu, length = base.doc_boundaries(ids[None])
         rope = base.rope_tables(length, cfg["head_dim"], cfg["rope_theta"], device)
-        with patch.object(WindowReadout, "apply", wraps=WindowReadout.apply) as read:
-            h = model.hidden(ids, *rope, cu, length)
-        read.assert_called_once()
-        current, query, gain, _, recent, older = read.call_args.args
-        self.assertIs(query, model.final_query)
-        self.assertIs(gain, model.norm)
-        self.assertEqual([recent.data_ptr(), older.data_ptr()], [seen[42].data_ptr(), seen[36].data_ptr()])
-        self.assertNotIn(current.data_ptr(), [s.data_ptr() for s in seen])
-        self.assertEqual(len(seen), 48)
-        self.assertTrue(torch.isfinite(h).all())
+        with patch.object(SoftUpdateWrite, "apply", side_effect=observe):
+            out = model.hidden(ids, *rope, cu, length)
+        self.assertEqual(len(states), 48)
+        self.assertEqual(len(completed), 7)
+        self.assertTrue(torch.equal(out, base.rms_norm(states[-1][0].flatten(-2), model.norm, cfg["eps"])))
+        # Isolate the history path. The last force enters the sum before mixing.
+        grads = torch.autograd.grad((completed[1].float() * torch.randn_like(completed[1].float())).mean(),
+                                    [states[6][2], model.layers[5].sites[1].query], allow_unused=True)
+        self.assertGreater(grads[0].norm(), 0)
+        self.assertTrue(grads[1] is None or grads[1].count_nonzero() == 0)
