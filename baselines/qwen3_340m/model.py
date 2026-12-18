@@ -15,7 +15,7 @@ from baselines.qwen3_340m.kernels.chord_read import GroupedRead
 from baselines.qwen3_340m.kernels.chord_write import SoftUpdateWrite
 
 CONFIG = dict(base.CONFIG, hidden=1024, inter=3584, layers=24, heads=16, kv_heads=8)
-METHODS = ("vanilla", "attnres", "mhc", "chord", "chord_multihead", "chord_multihead_sw_force", "chord_multihead_full_force")
+METHODS = ("vanilla", "attnres", "mhc", "chord", "chord_multihead")
 BLOCK_LAYERS = 3
 BETA = (.2, .4, .6, .8)
 INIT_STD = .006
@@ -53,10 +53,9 @@ class HyperConnection(nn.Module):
 
 class ChordSite(nn.Module):
     """One matrix per local head so MuonH normalizes each projection independently."""
-    def __init__(self, width, heads, terminal=False, *, window=False):
+    def __init__(self, width, heads, terminal=False):
         super().__init__()
         self.count = 3 if terminal else 6
-        self.query = nn.Parameter(torch.zeros(width)) if window else None
         self.weights = nn.ParameterList(
             nn.Parameter(torch.empty(self.count, width // heads)) for _ in range(heads)
         )
@@ -66,8 +65,6 @@ class ChordSite(nn.Module):
     def reset(self, generator):
         for weight in self.weights:
             nn.init.normal_(weight, std=INIT_STD, generator=generator)
-        if self.query is not None:
-            self.query.zero_()
         self.scales.fill_(.01)
         b = self.bias.view(-1, self.count)
         b.zero_()
@@ -80,8 +77,7 @@ class ChordSite(nn.Module):
     def forward(self, h, v, pre_gain, eps):
         heads = len(self.weights)
         return GroupedRead.apply(h, v, torch.stack(list(self.weights)),
-                                 self.bias.view(heads, -1), self.scales.view(heads, -1),
-                                 pre_gain, eps)
+                                 self.bias.view(heads, -1), self.scales.view(heads, -1), pre_gain, eps)
 
 
 def qkv(block, x, cos, sin, chord):
@@ -113,26 +109,18 @@ class Qwen3(base.Qwen3):
         super().__init__(config)
         self.method = method
         self.deterministic = False
-        self.sw_force = method == "chord_multihead_sw_force"
-        self.full_force = method == "chord_multihead_full_force"
-        self.force_attention = self.sw_force or self.full_force
-        self.chord = self.force_attention or method in ("chord", "chord_multihead")
-        if self.force_attention and chord_norm_version != 2:
-            raise ValueError("Force attention requires Chord normalization version 2")
+        self.chord = method in ("chord", "chord_multihead")
         if self.chord and chord_norm_version not in (1, 2):
             raise ValueError(f"Unknown Chord normalization version {chord_norm_version}")
         self.chord_norm_version = chord_norm_version if self.chord else None
-        self.groups = 4 if self.force_attention or method == "chord_multihead" else 1
+        self.groups = 4 if method == "chord_multihead" else 1
         width = config["hidden"]
         for i, block in enumerate(self.layers):
             if self.chord:
                 if self.chord_norm_version == 1:
                     del block.post_attn_layernorm, block.post_mlp_layernorm
-                block.sites = nn.ModuleList(
-                    ChordSite(width, self.groups, terminal=i == len(self.layers) - 1 and j == 1,
-                              window=self.force_attention and i >= BLOCK_LAYERS)
-                    for j in range(2)
-                )
+                block.sites = nn.ModuleList(ChordSite(width, self.groups, i == len(self.layers) - 1 and j == 1)
+                                            for j in range(2))
             elif method == "mhc":
                 block.sites = nn.ModuleList(HyperConnection(width, 2 * i + j) for j in range(2))
             elif method == "attnres":
@@ -143,7 +131,7 @@ class Qwen3(base.Qwen3):
 
     def lm_head_seed(self, seed):
         # Keep the backbone and residual generators at seed and seed + 1.
-        return seed + 2 if self.groups == 4 and self.chord_norm_version == 2 else None
+        return seed + 2 if self.method == "chord_multihead" and self.chord_norm_version == 2 else None
 
     @torch.no_grad()
     def init_weights(self, seed):
@@ -176,9 +164,6 @@ class Qwen3(base.Qwen3):
             h = x.unflatten(-1, (self.groups, -1)).float()
             h = (h * h.square().mean(-1, keepdim=True).clamp_min(1e-12).rsqrt()).to(x.dtype)
             v = torch.zeros_like(h)
-            history, partial = (), None
-            # Only blocks with future readers need a running sum.
-            last_block = (len(self.layers) - 1) // BLOCK_LAYERS
         elif self.method == "mhc":
             streams = x[None, :, None].expand(-1, -1, 4, -1)
         elif self.method == "attnres":
@@ -189,8 +174,7 @@ class Qwen3(base.Qwen3):
                 if self.chord:
                     pre = block.input_layernorm if j == 0 else block.post_attention_layernorm
                     legacy = self.chord_norm_version == 1
-                    site = block.sites[j]
-                    read, controls = site(h, v, None if legacy else pre, block.eps)
+                    read, controls = block.sites[j](h, v, None if legacy else pre, block.eps)
                     read = read.flatten(-2)
                     if legacy:
                         read = (read.float() * pre).to(read.dtype)
@@ -214,17 +198,7 @@ class Qwen3(base.Qwen3):
                     out = self.mlp(block, read, self.chord)
                 if self.chord:
                     post = None if legacy else (block.post_attn_layernorm if j == 0 else block.post_mlp_layernorm)
-                    collect = self.force_attention and i // BLOCK_LAYERS < last_block
-                    state = SoftUpdateWrite.apply(h, v, out.view_as(h), controls, post,
-                                                  collect, partial, site.query, *history)
-                    h, v = state[:2]
-                    if collect:
-                        partial = state[2]
-                        if j == 1 and (i + 1) % BLOCK_LAYERS == 0:
-                            # Full-width keys and values use a single non-affine block norm.
-                            snapshot = F.rms_norm(partial, partial.shape[-2:], eps=block.eps)
-                            history = (snapshot, *(history if self.full_force else history[:1]))
-                            partial = None
+                    h, v = SoftUpdateWrite.apply(h, v, out.view_as(h), controls, post)
                 elif self.method == "mhc":
                     streams = mhc.write(residual, out[None], post)
                 elif self.method == "attnres" and boundary:

@@ -19,3 +19,7 @@ The only changes to the recorded training config were method name and Git revisi
 The two variants matched exactly on the shared initialization test. The fused forward and backward paths passed the PyTorch reference comparison for all history lengths from zero to seven. The boundary test checked all 48 sublayers, the exact order of the previous snapshots, gradient connectivity and the position-only readout. On eight ranks a separate FSDP check found 644 finite backbone gradients and nonzero gradients for all 42 queries and all four terminal FFN projections.
 
 Two full-shape smoke updates and two eight-session Dev evaluations passed. The second update used 46.49 GiB peak allocated per rank. Reloading step one reproduced step two's loss, model and optimizer tensors exactly on all ranks. At 10:01 Beijing time on 2026-12-18 the full run started from step zero. The first three losses were 12.24109, 9.94289 and 9.28805. All 42 queries updated on the first step. No other job is scheduled behind it.
+
+## Early stop
+
+The owner stopped this run on 2026-12-18 at 11:21 Beijing time. The last logged update was 1,800. Training ended before the first scheduled Dev evaluation and checkpoint. Logs and the original source revision remain available.

@@ -1,6 +1,6 @@
 # MH-Chord with a window over Soft Forces
 
-[Implementation and equations](../../baselines/qwen3_340m/README.md#four-head-chord-with-a-soft-force-window) · [Matched MH-Chord control](https://wandb.ai/yibozhong657-none/swe-pretrain/runs/3ef3342e)
+[Implementation and equations](https://github.com/lululu39/swe-pretrain/blob/7850a64a3a7cf320c0723d384cebe07a431b9e61/baselines/qwen3_340m/README.md#four-head-chord-with-a-soft-force-window) · [Matched MH-Chord control](https://wandb.ai/yibozhong657-none/swe-pretrain/runs/3ef3342e)
 
 The position-window [SW2 run](https://wandb.ai/yibozhong657-none/swe-pretrain/runs/6bedbac1) was stopped on request on December 17 at 20:44 Beijing time. The last logged update was 15,550. Checkpoint weights, optimizer and RNG states at 6,166 and 12,331 were removed. The training logs, per-session Dev scores and configuration records were retained. The position-window code remains available at [40d68dc](https://github.com/lululu39/swe-pretrain/tree/40d68dc91f42c4bb7b5314a78289854e0ce1c3a3).
 
