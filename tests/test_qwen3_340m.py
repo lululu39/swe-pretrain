@@ -88,8 +88,13 @@ class ResidualRecipe(unittest.TestCase):
         added = set(sw.state_dict()) - set(old.state_dict())
         self.assertEqual(added, {f"layers.{i // 2}.sites.{i % 2}.query" for i in range(6, 2 * cfg["layers"])})
         self.assertTrue(all(sw.get_parameter(n).count_nonzero() == 0 for n in added))
+        full = Qwen3("chord_multihead_full_force", cfg)
+        full.init_weights(0)
+        self.assertEqual(sw.state_dict().keys(), full.state_dict().keys())
+        for key, value in sw.state_dict().items():
+            self.assertTrue(torch.equal(value, full.state_dict()[key]), key)
         with torch.device("meta"):
-            full = Qwen3("chord_multihead_sw_force")
+            full = Qwen3("chord_multihead_full_force")
             self.assertEqual(sum(p.numel() for p in full.parameters()), 602_802_864 + 42 * 1024)
 
     def test_optimizer_ownership_and_initialization(self):
@@ -233,9 +238,11 @@ class ResidualKernels(unittest.TestCase):
         def project(x, v):
             return (x * v).mean(-1, keepdim=True) / v.square().mean(-1, keepdim=True).clamp_min(1e-12) * v
 
-        # No completed blocks, one block, two blocks, and the last block with no further accumulation.
+        # Exercise every history length, including the last block with no further accumulation.
         for n, collect, first in ((0, True, True), (0, True, False), (1, True, False),
-                                  (2, True, True), (2, True, False), (2, False, True)):
+                                  (2, True, True), (2, True, False), (2, False, True),
+                                  (3, True, False), (4, True, False), (5, True, True),
+                                  (6, True, False), (7, False, True)):
             h, v, raw = [draw(*shape).bfloat16() for _ in range(3)]
             v[0].zero_()
             raw[1].zero_()
@@ -277,12 +284,17 @@ class ResidualKernels(unittest.TestCase):
                 self.assertLess(err, .01, (n, collect, first, a.shape, err))
 
     def test_force_window_boundaries(self):
+        for full in (False, True):
+            with self.subTest(full=full):
+                self._check_force_boundaries(full)
+
+    def _check_force_boundaries(self, full):
         from unittest.mock import patch
         from baselines.qwen3_340m.model import SoftUpdateWrite
 
         device = torch.device("cuda", torch.cuda.current_device())
         cfg = dict(CONFIG, hidden=256, vocab=512, heads=4, kv_heads=2, inter=512)
-        model = Qwen3("chord_multihead_sw_force", cfg).to(device)
+        model = Qwen3("chord_multihead_full_force" if full else "chord_multihead_sw_force", cfg).to(device)
         model.init_weights(0)
         write = SoftUpdateWrite.apply
         completed, states = [], []
@@ -294,8 +306,8 @@ class ResidualKernels(unittest.TestCase):
             if partial is not None:
                 self.assertIs(partial, states[-1][2])
             self.assertIs(query, model.layers[k // 2].sites[k % 2].query)
-            self.assertEqual(len(history), min(k // 6, 2))
-            for snapshot, expected in zip(history, completed[-2:][::-1], strict=True):
+            self.assertEqual(len(history), k // 6 if full else min(k // 6, 2))
+            for snapshot, expected in zip(history, reversed(completed if full else completed[-2:]), strict=True):
                 torch.testing.assert_close(snapshot, expected, rtol=0, atol=0)
                 self.assertTrue(snapshot.requires_grad)
             result = write(h, v, force, controls, post, collect, partial, query, *history)

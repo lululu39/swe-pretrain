@@ -1,4 +1,4 @@
-"""Fused Chord write, optional two-block Soft Force attention, and backward."""
+"""Fused Chord write, optional block Soft Force attention, and backward."""
 import torch
 import triton
 import triton.language as tl
@@ -16,22 +16,33 @@ def _score(x, q, width: tl.constexpr):
 
 
 @triton.jit
-def _force_mix(x, RECENT, OLDER, QUERY, idx, channel, mask, WIDTH: tl.constexpr):
+def _force_mix(x, HISTORY, QUERY, idx, channel, mask, WIDTH: tl.constexpr):
+    # A tuple of device pointers avoids packing the growing history at each site.
     q = tl.load(QUERY + channel, mask, 0.).to(tl.float32)
-    y = tl.load(RECENT + idx, mask, 0.).to(tl.float32)
     sx, rx = _score(x, q, WIDTH)
-    sy, ry = _score(y, q, WIDTH)
-    if OLDER is not None:
-        z = tl.load(OLDER + idx, mask, 0.).to(tl.float32)
-        sz, rz = _score(z, q, WIDTH)
-    else:
-        z = tl.full(x.shape, 0., tl.float32)
-        sz, rz = -float("inf"), 0.
-    peak = tl.maximum(tl.maximum(sx, sy), sz)
-    ex, ey, ez = tl.exp(sx - peak), tl.exp(sy - peak), tl.exp(sz - peak)
-    inv = 1. / (ex + ey + ez)
-    px, py, pz = ex * inv, ey * inv, ez * inv
-    return px * x + py * y + pz * z, q, y, z, px, py, pz, rx, ry, rz, sx, sy, sz
+    values, scores, invs = (x,), (sx,), (rx,)
+    peak = sx
+    for i in tl.static_range(len(HISTORY)):
+        y = tl.load(HISTORY[i] + idx, mask, 0.).to(tl.float32)
+        sy, ry = _score(y, q, WIDTH)
+        values += (y,)
+        scores += (sy,)
+        invs += (ry,)
+        peak = tl.maximum(peak, sy)
+    exps = ()
+    denom = 0.
+    for i in tl.static_range(len(values)):
+        e = tl.exp(scores[i] - peak)
+        exps += (e,)
+        denom += e
+    inv = 1. / denom
+    probs = ()
+    mixed = tl.full(x.shape, 0., tl.float32)
+    for i in tl.static_range(len(values)):
+        p = exps[i] * inv
+        probs += (p,)
+        mixed += p * values[i]
+    return mixed, q, values, probs, invs, scores
 
 
 @triton.jit
@@ -48,8 +59,8 @@ def _head_sum(x):
 
 @triton.jit
 def _soft_update_write(
-    H, V, F, P, POST, QUERY, RECENT, OLDER, PARTIAL, TOTAL,
-    NH, NV, GH, GV, GTOTAL, DH, DV, DF, DP, DPOST, DQUERY, DRECENT, DOLDER,
+    H, V, F, P, POST, QUERY, HISTORY, PARTIAL, TOTAL,
+    NH, NV, GH, GV, GTOTAL, DH, DV, DF, DP, DPOST, DQUERY, DHISTORY,
     G: tl.constexpr, D: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.constexpr,
     TAU_SQ: tl.constexpr,
 ):
@@ -82,9 +93,8 @@ def _soft_update_write(
             total += tl.load(PARTIAL + idx, lane < D, 0.).to(tl.float32)
         tl.store(TOTAL + idx, total, lane < D)
     if QUERY is not None:
-        current = delta
-        delta, q, y, z, px, py, pz, rx, ry, rz, sx, sy, sz = _force_mix(
-            current, RECENT, OLDER, QUERY, idx, channel, lane < D, G * D)
+        delta, q, values, probs, invs, scores = _force_mix(
+            delta, HISTORY, QUERY, idx, channel, lane < D, G * D)
     v2 = _head_sum(v * v) / D
     den = tl.maximum(v2, 1e-12)
     along = _head_sum(delta * v) / D / den
@@ -144,26 +154,24 @@ def _soft_update_write(
         tl.store(DP + 6 * row + 4, _head_sum(gv * parallel_vec))
         tl.store(DP + 6 * row + 5, _head_sum(gv * (d - parallel_vec)))
         if QUERY is not None:
-            # Pairwise softmax VJP avoids subtracting two nearly identical
-            # vectors when one source has almost all of the attention.
-            gx = tl.sum(g_delta * current)
-            gy = tl.sum(g_delta * y)
-            xy = px * py * (gx - gy)
-            if OLDER is not None:
-                gz = tl.sum(g_delta * z)
-                xz = px * pz * (gx - gz)
-                yz = py * pz * (gy - gz)
-                dz, dqz = _source_grad(g_delta, -xz - yz, z, q, pz, rz, sz, G * D)
-                tl.store(DOLDER + idx, dz, lane < D)
-            else:
-                xz, yz = 0., 0.
-            dy, dqy = _source_grad(g_delta, yz - xy, y, q, py, ry, sy, G * D)
-            tl.store(DRECENT + idx, dy, lane < D)
-            g_delta, dqx = _source_grad(g_delta, xy + xz, current, q, px, rx, sx, G * D)
-            dq = dqx + dqy
-            if OLDER is not None:
-                dq += dqz
+            # Pairwise softmax VJP on scalars preserves small gradients near saturation.
+            dots = ()
+            for i in tl.static_range(len(values)):
+                dots += (tl.sum(g_delta * values[i]),)
+            dq = tl.full(delta.shape, 0., tl.float32)
+            for i in tl.static_range(len(values)):
+                ds = 0.
+                for j in tl.static_range(len(values)):
+                    if i != j:
+                        ds += (probs[i] * probs[j]) * (dots[i] - dots[j])
+                dx, dqi = _source_grad(g_delta, ds, values[i], q, probs[i], invs[i], scores[i], G * D)
+                dq += dqi
+                if i == 0:
+                    dcurrent = dx
+                else:
+                    tl.store(DHISTORY[i - 1] + idx, dx, lane < D)
             tl.store(DQUERY + idx, dq, lane < D)
+            g_delta = dcurrent
         if GTOTAL is not None:
             g_delta += tl.load(GTOTAL + idx, lane < D, 0.).to(tl.float32)
         # Both gradient paths pass through the original Soft Force exactly once.
@@ -183,15 +191,15 @@ class SoftUpdateWrite(torch.autograd.Function):
     @staticmethod
     @torch.amp.custom_fwd(device_type="cuda")
     def forward(ctx, h, v, force, controls, post_gain, collect=False, partial=None,
-                query=None, recent=None, older=None):
+                query=None, *history):
         h, v, force = h.contiguous(), v.contiguous(), force.contiguous()
         groups, width = h.shape[-2:]
-        if (query is None) != (recent is None) or (older is not None and recent is None):
-            raise ValueError("Force attention requires a query and one or two completed blocks")
+        if (query is not None) != bool(history):
+            raise ValueError("Force attention requires a query and at least one completed block")
         if query is not None and (query.shape != (groups * width,) or not query.is_contiguous()
                                   or groups != 4 or post_gain is None):
             raise ValueError("Force attention requires four heads and a full-width query")
-        for x in (partial, recent, older):
+        for x in (partial, *history):
             if x is not None and (x.shape != h.shape or not x.is_contiguous() or x.dtype != h.dtype):
                 raise ValueError("Force history must match the Chord state layout")
         if partial is not None and not collect:
@@ -203,31 +211,31 @@ class SoftUpdateWrite(torch.autograd.Function):
         nh, nv = torch.empty_like(h), torch.empty_like(v)
         total = torch.empty_like(h) if collect else None
         _soft_update_write[ctx.grid](
-            h, v, force, controls, post_gain, query, recent, older, partial, total,
-            nh, nv, None, None, None, None, None, None, None, None, None, None, None,
+            h, v, force, controls, post_gain, query, history, partial, total,
+            nh, nv, None, None, None, None, None, None, None, None, None, None,
             *ctx.shape, False, FORCE_TAU**2, num_warps=ctx.warps,
         )
-        ctx.save_for_backward(h, v, force, controls, post_gain, query, recent, older)
+        ctx.save_for_backward(h, v, force, controls, post_gain, query, *history)
         return (nh, nv, total) if collect else (nh, nv)
 
     @staticmethod
     @torch.amp.custom_bwd(device_type="cuda")
     def backward(ctx, gh, gv, gtotal=None):
-        h, v, force, controls, post_gain, query, recent, older = ctx.saved_tensors
+        h, v, force, controls, post_gain, query, *history = ctx.saved_tensors
         dh, dv, df = torch.empty_like(h), torch.empty_like(v), torch.empty_like(force)
         dc = torch.empty_like(controls)
         shape = (h.size(0), h.size(1) * h.size(2))
         dpost = post_gain.new_empty(shape) if post_gain is not None else None
         dquery = query.new_empty(shape) if query is not None else None
-        drecent = torch.empty_like(recent) if recent is not None else None
-        dolder = torch.empty_like(older) if older is not None else None
+        history = tuple(history)
+        dhistory = tuple(torch.empty_like(x) for x in history)
         _soft_update_write[ctx.grid](
-            h, v, force, controls, post_gain, query, recent, older, None, None,
+            h, v, force, controls, post_gain, query, history, None, None,
             None, None, gh.contiguous(), gv.contiguous(), gtotal.contiguous() if gtotal is not None else None,
-            dh, dv, df, dc, dpost, dquery, drecent, dolder,
+            dh, dv, df, dc, dpost, dquery, dhistory,
             *ctx.shape, True, FORCE_TAU**2, num_warps=ctx.warps,
         )
         grads = (dh, dv, df, dc, dpost.sum(0) if dpost is not None else None, None,
                  gtotal if ctx.has_partial else None, dquery.sum(0) if dquery is not None else None,
-                 drecent, dolder)
+                 *dhistory)
         return grads[:len(ctx.needs_input_grad)]

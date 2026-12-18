@@ -15,7 +15,7 @@ from baselines.qwen3_340m.kernels.chord_read import GroupedRead
 from baselines.qwen3_340m.kernels.chord_write import SoftUpdateWrite
 
 CONFIG = dict(base.CONFIG, hidden=1024, inter=3584, layers=24, heads=16, kv_heads=8)
-METHODS = ("vanilla", "attnres", "mhc", "chord", "chord_multihead", "chord_multihead_sw_force")
+METHODS = ("vanilla", "attnres", "mhc", "chord", "chord_multihead", "chord_multihead_sw_force", "chord_multihead_full_force")
 BLOCK_LAYERS = 3
 BETA = (.2, .4, .6, .8)
 INIT_STD = .006
@@ -114,13 +114,15 @@ class Qwen3(base.Qwen3):
         self.method = method
         self.deterministic = False
         self.sw_force = method == "chord_multihead_sw_force"
-        self.chord = self.sw_force or method in ("chord", "chord_multihead")
-        if self.sw_force and chord_norm_version != 2:
+        self.full_force = method == "chord_multihead_full_force"
+        self.force_attention = self.sw_force or self.full_force
+        self.chord = self.force_attention or method in ("chord", "chord_multihead")
+        if self.force_attention and chord_norm_version != 2:
             raise ValueError("Force attention requires Chord normalization version 2")
         if self.chord and chord_norm_version not in (1, 2):
             raise ValueError(f"Unknown Chord normalization version {chord_norm_version}")
         self.chord_norm_version = chord_norm_version if self.chord else None
-        self.groups = 4 if self.sw_force or method == "chord_multihead" else 1
+        self.groups = 4 if self.force_attention or method == "chord_multihead" else 1
         width = config["hidden"]
         for i, block in enumerate(self.layers):
             if self.chord:
@@ -128,7 +130,7 @@ class Qwen3(base.Qwen3):
                     del block.post_attn_layernorm, block.post_mlp_layernorm
                 block.sites = nn.ModuleList(
                     ChordSite(width, self.groups, terminal=i == len(self.layers) - 1 and j == 1,
-                              window=self.sw_force and i >= BLOCK_LAYERS)
+                              window=self.force_attention and i >= BLOCK_LAYERS)
                     for j in range(2)
                 )
             elif method == "mhc":
@@ -212,7 +214,7 @@ class Qwen3(base.Qwen3):
                     out = self.mlp(block, read, self.chord)
                 if self.chord:
                     post = None if legacy else (block.post_attn_layernorm if j == 0 else block.post_mlp_layernorm)
-                    collect = self.sw_force and i // BLOCK_LAYERS < last_block
+                    collect = self.force_attention and i // BLOCK_LAYERS < last_block
                     state = SoftUpdateWrite.apply(h, v, out.view_as(h), controls, post,
                                                   collect, partial, site.query, *history)
                     h, v = state[:2]
@@ -221,7 +223,7 @@ class Qwen3(base.Qwen3):
                         if j == 1 and (i + 1) % BLOCK_LAYERS == 0:
                             # Full-width keys and values use a single non-affine block norm.
                             snapshot = F.rms_norm(partial, partial.shape[-2:], eps=block.eps)
-                            history = (snapshot, *history[:1])
+                            history = (snapshot, *(history if self.full_force else history[:1]))
                             partial = None
                 elif self.method == "mhc":
                     streams = mhc.write(residual, out[None], post)

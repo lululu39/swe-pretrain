@@ -36,6 +36,7 @@ bash baselines/qwen3_340m/run.sh --method "$method" --lr-mult 0.5 --schedule-ste
 | `chord` | 602,801,580 | Unit-RMS position, tangent velocity from rest and six position-conditioned controls |
 | `chord_multihead` | 602,802,864 | Four local 256-channel heads with initial retention biases for 0.2, 0.4, 0.6 and 0.8 |
 | `chord_multihead_sw_force` | 602,845,872 | Four-head Chord with attention over the current Soft Force and the two most recent completed blocks |
+| `chord_multihead_full_force` | 602,845,872 | Same four-head Chord using all completed Soft Force blocks |
 
 All models have 24 layers, width 1024, intermediate width 3584, 16 query and eight KV heads of width 64, 500,000 RoPE base, QK RMSNorm and untied 128,256-row input and output weights. Vanilla, Block AttnRes and mHC use the original learned pre- and post-branch RMSNorms.
 
@@ -61,6 +62,12 @@ Each attention or FFN sublayer contributes its own unmixed F to S. The running s
 The first six sublayers use F directly. The next six attend to F and one complete block. The remaining 36 use all three values. Each site with history has an independent 1,024-channel query initialized to zero in the AttnRes Adam group. Normalized keys use the AttnRes epsilon and unscaled dot product. All four heads share the attention probabilities. The terminal output is the original full-width RMSNorm of h.
 
 The five live vectors per token are h, v, S and two snapshots. These states use BF16. The Soft Force, full-width attention, state update and each addition into S compute in FP32 before writing BF16 states. The write kernel reads the snapshots in place, recomputes the mix in backward and sends the gradient of S directly to both the previous sum and F. It saves no per-sublayer partial sums for backward. See the [eight-GPU verification](../../docs/runs/2026-12-17-swe-sw-force.md).
+
+## Full Block Force
+
+`chord_multihead_full_force` removes the two-snapshot cap from `chord_multihead_sw_force`. Each of the eight three-layer blocks attends to the current Soft Force and **all** previously completed, normalized block sums. The final block has eight candidates, including its current Force. The partial sum still only feeds future blocks. There is no extra input embedding, readout query or velocity read at the output. Query count, initialization, optimizer grouping, Chord update and training schedule are the same as SW Force.
+
+A single Triton program loads the current token's sources using a tuple of existing snapshot pointers. It computes the softmax, mixes the values and performs the Chord update without constructing a packed history or saving an attention matrix. The backward recomputes the mix and returns gradients for every snapshot. The largest logical residual state in this 24-layer model is nine vectors per token (h, v and seven completed snapshots in the last block). The memory grows with the block count.
 
 ## Training and checkpoints
 
